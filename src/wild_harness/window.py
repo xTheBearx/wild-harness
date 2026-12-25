@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
     QLineEdit,
@@ -362,10 +363,17 @@ class MainWindow(QMainWindow):
         backend.servers.connect(panel_.servers.setText)
 
         cancel = QShortcut(QKeySequence("Escape"), self)
-        cancel.activated.connect(lambda: self._picking and backend.cancel_pick())
+        cancel.activated.connect(self._escape)
+
+    def _escape(self) -> None:
+        if self._picking:
+            self.backend.cancel_pick()
+        elif self.editor.find_bar.isAncestorOf(QApplication.focusWidget()):
+            self.editor.hide_find()
 
     def _tab(self, index: int) -> None:
         self.panes.setCurrentIndex(index)
+        self.editor.bar.menus.setEnabled(index == EDITOR)  # so Alt+F does not reach it
         self._show_place()
 
     def _say(self, text: str, color: str = "accent") -> None:

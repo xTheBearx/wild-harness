@@ -246,17 +246,22 @@ class Agent:
                 self.ui.activity(found, reply.text)
             if shown := prose(reply.text):
                 self.ui.say(shown)
-            if not calls and may_ask and promises(shown):
-                self.ui.activity("It only said what it will do, so it is asked to do it now", GO_ON)
+            stuck = not calls and (not shown or promises(shown))
+            if stuck and may_ask:
+                what = "only said what it will do" if shown else "gave an empty answer"
+                self.ui.activity(f"It {what}, so it is asked to do it now", GO_ON)
                 may_ask, asked, reply = False, True, None
                 await self.chat.send(GO_ON)
                 continue
             if not calls:
                 await self.chat.rest()
-                if asked and promises(shown):
+                if asked and stuck:
+                    what = (
+                        "says what it will do, but does not do it" if shown else "answers nothing"
+                    )
                     raise ToolError(
-                        "The AI says what it will do, but does not do it, even when asked again. "
-                        "Try again in a new chat, or choose a stronger model on the website."
+                        f"The AI {what}, even when asked again. Try again in a new chat, or choose "
+                        "a stronger model on the website."
                     )
                 return
             may_ask, asked, reply = True, False, None

@@ -198,11 +198,20 @@ Enter them under **Settings > MCP servers**, in the format other MCP clients use
 `${NAME}` is replaced by an environment variable. Messages from local servers are written to
 `.wild-harness/logs`. Servers that need a browser (OAuth) sign-in are not supported yet.
 
-## Editor keys
+## Editing code
 
-Ctrl+S save, Ctrl+Shift+S save all, Ctrl+F find, F3 and Shift+F3 next and previous, Ctrl+/
-comment, Ctrl+L ask about the selected lines, Tab and Shift+Tab indent the selection, Ctrl+W
-close. Right-click the file list for a new file or folder. Line endings and encoding are kept as they were.
+The File, Edit, Search and Lines menus above the editor hold every editing command with its key,
+and the buttons next to them the most used ones. Right-click the text for the same commands, and
+the file list for a new file or folder.
+
+- **Search** finds and replaces in the open file, with **Match case** and **Whole words**. Whole
+  words treats `clk_en` as one word, so looking for `clk` skips it. One Ctrl+Z takes back a whole
+  **Replace all**.
+- **Lines** indents, comments, duplicates, moves and deletes the selected lines, or the line with
+  the cursor.
+- Tab and Shift+Tab also indent the selection. Escape closes the search bar.
+
+Line endings and encoding are kept as they were.
 
 ## Limits
 

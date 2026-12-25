@@ -662,6 +662,146 @@ def test_tabs_unsaved_marks_and_find(app, project):
     assert editor.textCursor().selectedText() == "out"
 
 
+def test_menus_do_what_they_say(app, project, monkeypatch):
+    pane = EditorPane()
+    actions = pane.bar.actions_
+    assert not actions["new"].isEnabled() and not actions["find"].isEnabled()
+    pane.set_project(project)
+    pane.open(project / "a.vhd")
+    pane.show()
+    editor = pane.current()
+    text = lambda: editor.toPlainText()  # noqa: E731
+    enabled = lambda: {n for n, a in actions.items() if a.isEnabled()}  # noqa: E731
+    assert not enabled() & {"save", "save_all", "undo", "redo", "cut", "copy"}
+    editor.go_to(2)
+    actions["indent"].trigger()
+    assert text() == "begin\n    q <= d;\nend;\n" and enabled() >= {"save", "save_all", "undo"}
+    actions["unindent"].trigger()
+    actions["comment"].trigger()
+    assert text() == "begin\n  -- q <= d;\nend;\n"
+    actions["undo"].trigger()
+    assert text() == "begin\n  q <= d;\nend;\n" and "redo" in enabled()
+    actions["redo"].trigger()
+    actions["comment"].trigger()
+    editor.selectAll()
+    assert enabled() >= {"cut", "copy"}
+    actions["copy"].trigger()
+    actions["cut"].trigger()
+    assert text() == ""
+    actions["paste"].trigger()
+    assert text() == "begin\n  q <= d;\nend;\n"
+    actions["save"].trigger()
+    assert (project / "a.vhd").read_bytes() == b"begin\r\n  q <= d;\r\nend;\r\n"
+    assert "save" not in enabled()
+    actions["wrap"].trigger()
+    assert editor.lineWrapMode() == editor.LineWrapMode.WidgetWidth and pane.bar.right_click_menu()
+    monkeypatch.setattr("PySide6.QtWidgets.QInputDialog.getInt", lambda *a: (3, True))
+    actions["goto"].trigger()
+    assert editor.textCursor().blockNumber() == 2
+    pane.show_diff(project / "a.vhd", "a\n", "b\n")
+    assert "find" in enabled() and not enabled() & {"undo", "paste", "indent", "replace", "close"}
+    pane.close()
+
+
+def test_whole_lines_can_be_moved_copied_and_deleted(app, tmp_path):
+    path = tmp_path / "x.vhd"
+    path.write_text("a\nb\U0001f600\nc")
+    editor = FileEditor(path)
+    editor.go_to(2)
+    editor.moveCursor(editor.textCursor().MoveOperation.EndOfLine)
+    spot = lambda: (editor.textCursor().blockNumber(), editor.textCursor().atBlockEnd())  # noqa: E731
+    steps = (
+        (editor.move_lines_up, "b\U0001f600\na\nc", 0),
+        (editor.move_lines_up, "b\U0001f600\na\nc", 0),
+        (editor.duplicate_lines, "b\U0001f600\nb\U0001f600\na\nc", 1),
+        (editor.move_lines_down, "b\U0001f600\na\nb\U0001f600\nc", 2),
+        (editor.move_lines_down, "b\U0001f600\na\nc\nb\U0001f600", 3),
+        (editor.move_lines_down, "b\U0001f600\na\nc\nb\U0001f600", 3),
+    )
+    for act, text, line in steps:
+        act()
+        assert editor.toPlainText() == text and spot() == (line, True)
+    editor.delete_lines()
+    assert editor.toPlainText() == "b\U0001f600\na\nc"
+    editor.go_to(1)
+    editor.delete_lines()
+    assert editor.toPlainText() == "a\nc"
+    editor.selectAll()
+    editor.delete_lines()
+    assert editor.toPlainText() == ""
+    editor.undo()
+    assert editor.toPlainText() == "a\nc"
+
+
+def test_find_and_replace(app, project):
+    pane = EditorPane()
+    pane.set_project(project)
+    (project / "b.vhd").write_text("clk_en <= clk and CLK;\n-- clk\n")
+    pane.open(project / "b.vhd")
+    editor = pane.current()
+    pane.find_box.setText("clk")
+    pane.find()
+    assert pane.found.text() == "1 of 4"
+    pane.whole_words.setChecked(True)
+    pane.find()
+    assert pane.found.text() == "1 of 3" and editor.textCursor().selectionStart() == 10
+    pane.find_back()
+    assert pane.found.text() == "3 of 3"
+    pane.replace_box.setText(r"\1clock")
+    pane.find()
+    pane.replace()
+    assert editor.toPlainText() == "clk_en <= \\1clock and CLK;\n-- clk\n"
+    assert editor.textCursor().selectedText() == "CLK"
+    pane.match_case.setChecked(True)
+    pane.replace()  # what is selected is no match any more, so it stays
+    assert editor.toPlainText().endswith("CLK;\n-- clk\n") and pane.found.text() == "1 of 1"
+    pane.replace_box.setText("ck")
+    pane.replace_all()
+    assert editor.toPlainText() == "clk_en <= \\1clock and CLK;\n-- ck\n"
+    editor.undo()
+    pane.match_case.setChecked(False)
+    pane.whole_words.setChecked(False)
+    pane.replace_box.setText("clk2")
+    pane.replace_all()
+    assert editor.toPlainText() == "clk2_en <= \\1clock and clk2;\n-- clk2\n"
+    assert pane.found.text() == "3 replaced"
+    editor.undo()
+    assert editor.toPlainText() == "clk_en <= \\1clock and CLK;\n-- clk\n"
+    pane.find_box.setText("nothing")
+    pane.replace_all()
+    assert pane.found.text() == "Not found"
+
+
+def test_editor_keys(make, project):
+    w = make()
+    pane = w.editor
+    w.tabs.setCurrentIndex(EDITOR)
+    pane.open(project / "a.vhd")
+    w.activateWindow()
+    until(lambda: pane.current().hasFocus())
+    editor, key, mod = pane.current(), Qt.Key, Qt.KeyboardModifier
+    editor.go_to(2)
+    QTest.keyClick(editor, key.Key_D, mod.ControlModifier)
+    assert editor.toPlainText() == "begin\n  q <= d;\n  q <= d;\nend;\n"
+    QTest.keyClick(editor, key.Key_K, mod.ControlModifier | mod.ShiftModifier)
+    QTest.keyClick(editor, key.Key_Up, mod.AltModifier)
+    assert editor.toPlainText() == "begin\nend;\n  q <= d;\n"
+    QTest.keyClick(editor, key.Key_Z, mod.ControlModifier)
+    assert editor.toPlainText() == "begin\n  q <= d;\nend;\n"
+    QTest.keyClick(editor, key.Key_H, mod.ControlModifier)
+    until(lambda: pane.find_box.hasFocus() and pane.replace_row.isVisible())
+    QTest.keyClicks(pane.find_box, "x")
+    QTest.keyClick(pane.find_box, key.Key_Z, mod.ControlModifier)
+    assert pane.find_box.text() == "" and editor.toPlainText() == "begin\n  q <= d;\nend;\n"
+    QTest.keyClick(pane.find_box, key.Key_Escape)
+    until(lambda: not pane.find_bar.isVisible() and editor.hasFocus())
+    w.assistant.ask.setFocus()
+    QTest.keyClick(w.assistant.ask, key.Key_Escape)
+    assert w.assistant.ask.hasFocus()
+    w.tabs.setCurrentIndex(BROWSER)
+    assert not pane.bar.menus.isEnabled()
+
+
 def test_unsaved_file_blocks_allow_until_confirmed(make, server, project, monkeypatch):
     w = make()
     teach(w, server)
@@ -783,9 +923,9 @@ def test_send_lines_and_files_along(make, server, project):
     cursor.setPosition(8)  # inside line 2
     cursor.movePosition(cursor.MoveOperation.NextCharacter, cursor.MoveMode.KeepAnchor, 3)
     editor.setTextCursor(cursor)
-    w.editor._ask_about()
+    w.editor.ask_about()
     assert [p.title for p in w.assistant.parts] == ["a.vhd, line 2"]
-    w.editor._ask_about()  # the same lines are not added twice
+    w.editor.ask_about()  # the same lines are not added twice
     assert len(w.assistant.parts) == 1
 
     ask.insertPlainText("Explain with @to")
@@ -805,7 +945,7 @@ def test_send_lines_and_files_along(make, server, project):
     # A file that may hold secrets is asked about. Refusing gives the request back.
     server.received.clear()
     w.editor.open(project / ".env")
-    w.editor._ask_about()
+    w.editor.ask_about()
     ask.setPlainText("Use this")
     w.assistant.send_button.click()
     until(lambda: w.assistant.approval)
@@ -885,3 +1025,86 @@ def test_another_conversation_is_left_alone(make, server, project):
     js(w, f"void elsewhere({json.dumps(EDIT)})")
     spin(4)
     assert not w._busy and not w.assistant.approval and len(server.received) == 1
+
+
+SPACED = """Creating it.
+~~~~
+@@tool write_file
+{"path": "b.py"}
+@@content
+import os
+
+print(1)
+
+
+def f():
+    a = 1
+
+    return a
+@@end
+@@tool edit_file
+{"path": "b.py"}
+@@old
+import os
+
+print(1)
+@@new
+import os
+import time
+
+print(2)
+@@end
+~~~~
+"""
+
+
+@pytest.mark.parametrize("page", ["?lines", "?lines=empty", "?lines=br", "?lines&plain"])
+def test_blank_lines_in_code_are_kept(make, server, project, page):
+    w = make(page)
+    if "plain" not in page:
+        teach(w, server)
+    until(lambda: w.report.get("input") == "found")
+    server.replies += [SPACED, "All done."]
+    w.send("Make b.py")
+    until(lambda: w.assistant.approval)
+    w.assistant.always.emit(w.assistant.approval)
+    until(lambda: "All done." in log_text(w) and not w._busy)
+    end = "\n\ndef f():\n    a = 1\n\n    return a\n"
+    assert (project / "b.py").read_text() == "import os\nimport time\n\nprint(2)\n" + end
+
+
+def test_an_answer_of_only_buttons_is_empty(make, server, project):
+    w = make("?actions")
+    teach(w, server)
+    server.replies += ["", LOOK, "Yes"]
+    w.send("What is in a.vhd?")
+    until(lambda: "Yes" in log_text(w) and not w._busy)
+    assert "It gave an empty answer, so it is asked" in log_text(w)
+    assert "2nd Opinion" not in log_text(w) and "no tool call" in server.received[1]
+
+
+def test_message_box_is_found_in_the_panel_around_it(make, server):
+    w = make(input="#f", send='[type="submit"]')
+    until(lambda: load_site("fake").input == 'textarea[name="msg"]')
+    server.replies += ["Fine."]
+    w.send("Hello")
+    until(lambda: server.received)
+    assert "The user's request:\nHello" in server.received[0]
+
+
+def test_message_box_that_takes_only_real_input(make, server):
+    w = make("?trusted")
+    until(lambda: w.report.get("input") == "found")
+    server.replies += ["Fine."]
+    w.send("Hello")
+    until(lambda: server.received)
+    assert "The user's request:\nHello" in server.received[0]
+
+
+def test_an_answer_in_a_draft_field_is_read(make, server, project):
+    w = make("?draft&actions")
+    teach(w, server)
+    server.replies += [LOOK, "It is a register."]
+    w.send("What is in a.vhd?")
+    until(lambda: "It is a register." in log_text(w) and not w._busy)
+    assert "Result 1, read_file" in server.received[1] and "2nd Opinion" not in log_text(w)

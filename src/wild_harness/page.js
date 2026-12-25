@@ -14,15 +14,47 @@ window.__wh ??= (() => {
   }
   const first = (selector) => all(selector).find(visible);
 
+  // The message box, also when the selector stands for the panel around it.
+  const FIELD = `textarea, input:not([type]), input[type=text], ${EDITABLE}`;
+  const area = (e) => e.getBoundingClientRect().width * e.getBoundingClientRect().height;
+  function fieldIn(e) {
+    if (!e || e.matches(FIELD)) return e;
+    return all(FIELD, e).filter((f) => visible(f) && !f.parentElement?.closest(EDITABLE)).sort((a, b) => area(b) - area(a))[0];
+  }
+  function boxAt(selector) {
+    const e = first(selector);
+    return fieldIn(e) ?? e;
+  }
+
   // Some pages leave parts that are scrolled out of view undrawn, and the browser then gives
   // no text for them. This has them drawn, and returns the text.
   function textOf(e) {
     for (let n = e; n; n = parent(n)) unhide(n);
     e.querySelectorAll("*").forEach(unhide);
-    return e.innerText ?? "";
+    return textIn(e);
   }
   function unhide(e) {
     if (getComputedStyle(e).contentVisibility === "auto") e.style.setProperty("content-visibility", "visible", "important");
+  }
+
+  // The text of a code block. Many pages put each line in a block of its own, and then the
+  // browser's text has a blank line twice, or not at all.
+  function codeOf(e) {
+    const parts = [...e.children], bare = [...e.childNodes].some((n) => n.nodeType === 3 && n.data.trim());
+    if (bare || !parts.length) return e.innerText ?? "";
+    if (parts.length === 1 && e.childNodes.length === 1) return codeOf(parts[0]);
+    const block = (c) => /^(block|flex|grid|list-item|flow-root)$/.test(getComputedStyle(c).display);
+    if (/flex|grid/.test(getComputedStyle(e).display) || !parts.every(block)) return e.innerText;
+    return parts.map((c) => codeOf(c).replace(/\n$/, "")).join("\n");
+  }
+  function textIn(e) {
+    if (e.matches("pre")) return codeOf(e);
+    let text = e.innerText ?? "";
+    for (const p of e.querySelectorAll("pre")) {
+      const drawn = p.innerText.trim(), code = codeOf(p).trim();
+      if (drawn !== code) text = text.replace(drawn, () => code);
+    }
+    return text;
   }
 
   // --- selectors ---------------------------------------------------------------------
@@ -31,12 +63,14 @@ window.__wh ??= (() => {
   const steady = (v) => v && v.length < 80 && !/\d{3}|[:\n]/.test(v);
   const classes = (e) => [...e.classList].filter(steady).map((c) => "." + CSS.escape(c));
   const parent = (e) => e.parentElement || (e.getRootNode().host ?? null);
-  const NAMES = ["data-testid", "data-test-id", "name", "id", "aria-label", "placeholder", "title", "role", "type"];
+  const NAMES = ["data-testid", "data-test-id", "name", "id", "aria-label", "title", "role", "type"];
 
   function control(e) {
     const root = e.getRootNode(), tag = e.localName;
     const options = NAMES.filter((a) => steady(e.getAttribute(a))).map((a) => `${tag}[${a}=${quote(e.getAttribute(a))}]`);
     options.push(tag, ...classes(e).map((c) => tag + c), tag + classes(e).join(""));
+    // Last, as it is in the user's language, and some pages change it all the time.
+    if (steady(e.getAttribute("placeholder"))) options.push(`${tag}[placeholder=${quote(e.getAttribute("placeholder"))}]`);
     const found = options.find((s) => root.querySelectorAll(s).length === 1);
     if (found) return found;
     const path = [];
@@ -158,17 +192,19 @@ window.__wh ??= (() => {
 
   // --- talking -----------------------------------------------------------------------
   function state(s) {
-    const found = all(s.reply), last = found.at(-1);
+    const found = all(s.reply), last = found.at(-1), text = last ? said(last) : "", box = boxAt(s.input);
     return {
       host: location.hostname,
-      input: Boolean(first(s.input)),
+      input: Boolean(boxAt(s.input)),
+      field: box && !box.matches(s.input) ? control(box) : "", // better than the selector in use
       send: all(s.send).some(visible),
       sendable: s.send ? all(s.send).some((e) => visible(e) && enabled(e)) : true,
-      busy: s.busy ? all(s.busy).some((e) => visible(e) && enabled(e)) : writing(first(s.input)),
+      busy: s.busy ? all(s.busy).some((e) => visible(e) && enabled(e)) : writing(boxAt(s.input)),
       writing: signs().length > 0,
       blocked: all(s.blocked).some(visible),
       count: found.length,
-      text: last ? said(last) : "",
+      text,
+      empty: Boolean(last && !text && [...last.querySelectorAll("button, [role=button]")].some(visible)),
     };
   }
 
@@ -188,15 +224,15 @@ window.__wh ??= (() => {
       at = at.closest("pre") ?? at;
       const WHOLE = /^[ \t]*@@tool[ \t\u00a0]+\S+[^]*?^[ \t]*@@end\s*$/m;
       for (let i = 0; i < 4 && !WHOLE.test(at.innerText) && at.parentElement && at.parentElement !== document.body && !(box && at.parentElement.contains(box)); i++) at = at.parentElement;
-      const call = at.innerText.match(WHOLE);
-      if (call && !sent.includes(squash(call[0]))) found.set(at, {at, text: at.innerText});
+      const text = textIn(at), call = text.match(WHOLE);
+      if (call && !sent.includes(squash(call[0]))) found.set(at, {at, text});
     }
     return [...found.values()].filter((c) => ![...found.keys()].some((e) => e !== c.at && c.at.contains(e)));
   }
   let before = null; // the calls already on the page when the last message was typed
 
   function learn(s, message) {
-    const box = first(s.input), sent = squash(message);
+    const box = boxAt(s.input), sent = squash(message);
     textOf(document.body);
     const start = sent.slice(0, 80), end = sent.slice(-40);
     const has = (e, parts) => {
@@ -268,11 +304,14 @@ window.__wh ??= (() => {
       }
     };
     walk(reply);
+    const labels = [];
     let full = drawn;
     for (const h of reply.querySelectorAll('h1, h2, h3, h4, h5, h6, [id^="heading-"]')) {
       const line = (h.innerText ?? "").trim(), size = h.getBoundingClientRect();
       const label = h.id.startsWith("heading-") || (size.width <= 1 && size.height <= 1);
-      if (label && line && full.trimStart().startsWith(line)) full = full.trimStart().slice(line.length);
+      if (!label || !line || !full.trimStart().startsWith(line)) continue;
+      full = full.trimStart().slice(line.length);
+      labels.push(h);
     }
     let text = full, from = 0;
     for (const x of extra) {
@@ -284,14 +323,24 @@ window.__wh ??= (() => {
         break;
       }
     }
-    return text.trim() ? text : full;
+    // Some sites put a draft in a field where the user can change it.
+    const drafts = [...reply.querySelectorAll("textarea")].map((t) => t.value.trim()).filter(Boolean);
+    if (drafts.length) return [text, ...drafts].join("\n\n");
+    if (text.trim()) return text;
+    // A very short reply can share a row with buttons, but buttons alone are no reply.
+    const walker = document.createTreeWalker(reply, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const at = walker.currentNode.parentElement;
+      if (walker.currentNode.data.trim() && !at.closest(BUTTON) && visible(at) && !labels.some((h) => h.contains(at))) return full;
+    }
+    return "";
   }
 
   function read(s) {
     const last = all(s.reply).at(-1);
     if (!last) return {text: "", blocks: []};
     const blocks = [...last.querySelectorAll("pre")].filter((p) => !p.parentElement.closest("pre"));
-    return {text: said(last), blocks: blocks.map((p) => p.innerText)};
+    return {text: said(last), blocks: blocks.map(codeOf)};
   }
 
   // After a turn the user may get another answer on the page: a second opinion from another AI,
@@ -300,7 +349,7 @@ window.__wh ??= (() => {
   function settle(s, message) {
     textOf(document.body);
     const last = all(s.reply).at(-1), anchor = shownAt(message) ?? last;
-    before = new Set(toolCalls("", first(s.input)).map((c) => squash(c.text)));
+    before = new Set(toolCalls("", boxAt(s.input)).map((c) => squash(c.text)));
     rest = anchor && {anchor, sign: squash(anchor.innerText).slice(0, 200), last, size: -1, found: null};
     return rest ? (last ? said(last) : "") : null;
   }
@@ -321,9 +370,13 @@ window.__wh ??= (() => {
   // to another site can never receive the message.
   const allowed = (hosts) => hosts.includes(location.hostname);
 
-  function fill(s, text, hosts) {
-    const box = allowed(hosts) && first(s.input);
-    if (!box) return false;
+  // Editors that keep the text in a form of their own. They take it only the way a user pastes.
+  const PASTED = "[data-slate-editor], [data-lexical-editor], .public-DraftEditor-content";
+
+  // Get ready to replace what is in the box. Returns how the text has to be entered.
+  function select(s, hosts) {
+    const box = allowed(hosts) && boxAt(s.input);
+    if (!box) return "";
     rest = null;
     noteIdle(box);
     usual = new WeakSet(signs().map(({e}) => e));
@@ -332,23 +385,38 @@ window.__wh ??= (() => {
     before = new Set(toolCalls("", box).map((c) => squash(c.text)));
     box.focus();
     if ("value" in box) {
+      box.select();
+      return "value";
+    }
+    // From the first to the last place for text, leaving out a placeholder.
+    const spots = [], walker = document.createTreeWalker(box, NodeFilter.SHOW_ALL, (n) =>
+      n.nodeType === 1 && n.getAttribute("contenteditable") === "false" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+    while (walker.nextNode()) if (!walker.currentNode.firstChild) spots.push(walker.currentNode);
+    if (spots.length) {
+      const from = spots[0], to = spots.at(-1), text = (n) => n.nodeType === 3, at = (n) => [...n.parentNode.childNodes].indexOf(n);
+      getSelection().setBaseAndExtent(text(from) ? from : from.parentNode, text(from) ? 0 : at(from), text(to) ? to : to.parentNode, text(to) ? to.length : at(to));
+    } else getSelection().selectAllChildren(box);
+    return box.closest(PASTED) ? "paste" : "type";
+  }
+
+  function fill(s, text, hosts, how) {
+    const box = allowed(hosts) && boxAt(s.input);
+    if (!box) return false;
+    if (how === "value") {
       const proto = box.localName === "textarea" ? HTMLTextAreaElement : HTMLInputElement;
       Object.getOwnPropertyDescriptor(proto.prototype, "value").set.call(box, text);
       box.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText"}));
       box.dispatchEvent(new Event("change", {bubbles: true}));
-    } else {
-      getSelection().selectAllChildren(box);
-      document.execCommand("insertText", false, text);
-      if (!box.innerText.trim()) {
-        const data = new DataTransfer();
-        data.setData("text/plain", text);
-        box.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: data}));
-      }
+    } else if (how === "type") document.execCommand("insertText", false, text);
+    else {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      box.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: data}));
     }
     return true;
   }
 
-  const typed = (s) => { const box = first(s.input); return box ? ("value" in box ? box.value : box.innerText) : ""; };
+  const typed = (s) => { const box = boxAt(s.input); return box ? ("value" in box ? box.value : box.innerText.replace(/[\uFEFF\u200B]/g, "")) : ""; };
 
   function send(s, hosts) {
     if (!allowed(hosts)) return false;
@@ -357,7 +425,7 @@ window.__wh ??= (() => {
       button?.click();
       return Boolean(button);
     }
-    const box = first(s.input), key = {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true};
+    const box = boxAt(s.input), key = {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true};
     if (!box) return false;
     if (box.dispatchEvent(new KeyboardEvent("keydown", key))) box.closest("form")?.requestSubmit();
     box.dispatchEvent(new KeyboardEvent("keyup", key));
@@ -402,7 +470,12 @@ window.__wh ??= (() => {
   const EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
   const target = (ev) => {
     const e = ev.composedPath().find((n) => n.nodeType === 1);
-    if (picking === "input") return e.closest(`textarea, input, ${EDITABLE}`) || e;
+    if (picking === "input") {
+      // A click next to the text, or on a hint that lies over it, means the field in that panel.
+      const known = e.closest(FIELD);
+      for (let n = e, i = 0; !known && n && n !== document.body && i < 5; n = parent(n), i++) if (fieldIn(n)) return fieldIn(n);
+      return known || e;
+    }
     if (picking === "send") return e.closest("button, [role=button], input[type=submit]") || e;
     return e;
   };
@@ -439,5 +512,5 @@ window.__wh ??= (() => {
   }
   const pickResult = () => { const r = result; result = null; return r; };
 
-  return {detect, state, learn, answered, ignoreSigns, read, settle, later, fill, typed, send, marks, pickStart, pickStop, pickResult};
+  return {detect, state, learn, answered, ignoreSigns, read, settle, later, select, fill, typed, send, marks, pickStart, pickStop, pickResult};
 })();

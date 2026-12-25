@@ -86,6 +86,8 @@ class Chat:
             state = await self._call("state", self._selectors)
         except PageBusy:
             return report | {"loading": True}
+        if state["field"]:  # the saved place is the panel around the message box
+            self.site.input, report["changed"] = state["field"], True
         for part in ("input", "send"):
             if getattr(self.site, part):
                 report[part] = "found" if state[part] else "hidden"
@@ -233,13 +235,15 @@ class Chat:
             await asyncio.sleep(delay)
         self._baseline = (state["count"], state["text"])
         try:
-            if not await self._call("fill", self._selectors, text, self.site.hosts):
-                raise PageBusy
-            await asyncio.sleep(0.15)
-            typed = await self._call("typed", self._selectors)
+            typed = await self._fill(text)
         except PageBusy:
             raise BrowserError("The page changed while the message was typed. Try again.") from None
         if "".join(typed.split()) != "".join(text.split()):
+            if not typed.strip():
+                raise BrowserError(
+                    "No text arrived in the message box. On the Browser tab, press Pick next to "
+                    "Message box and click where you would type."
+                )
             raise BrowserError(
                 f"The site did not accept the whole message ({len(typed)} of {len(text)} "
                 "characters). Lower the longest message in Settings."
@@ -252,6 +256,27 @@ class Chat:
         else:
             await self._press_send()
         self._last_send = time.monotonic()
+
+    async def _fill(self, text: str) -> str:
+        """Put the text in the message box. Returns what the box then holds."""
+        page, hosts = self._selectors, self.site.hosts
+        lines, ways = [x.strip() for x in text.split("\n") if x.strip()], []
+        while True:
+            how = await self._call("select", page, hosts)
+            if not how:
+                raise PageBusy
+            if how in ways:  # it did not work, so try another way
+                how = "paste" if how == "type" else "type"
+            ways.append(how)
+            if how == "paste":
+                await asyncio.sleep(0.3)  # editors notice only after a while what is selected
+            if not await self._call("fill", page, text, hosts, how):
+                raise PageBusy
+            await asyncio.sleep(0.2)
+            typed = await self._call("typed", page)
+            there = [x.strip() for x in typed.split("\n") if x.strip()]
+            if there == lines or len(ways) == 2:
+                return typed
 
     async def _press_send(self) -> None:
         for attempt in range(50):  # many sites show or enable the button only after typing
@@ -454,6 +479,11 @@ class Chat:
                         return missed
                     self._waiting = False
                     return Reply(**data)
+            elif now != self._baseline and state["empty"] and idle >= self._pause(state, "") * 3:
+                if missed := await self._missed():
+                    return missed
+                self._waiting = False
+                return Reply("", [])  # there are only the page's buttons for a finished reply
             elif idle > self.site.stable_seconds and time.monotonic() - looked > 3:
                 # Nothing where replies should be. A tool call elsewhere shows where they are.
                 looked = time.monotonic()

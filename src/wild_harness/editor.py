@@ -6,19 +6,18 @@ import difflib
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QFileInfo, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QDir, QFileInfo, QRect, QRegularExpression, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
     QIcon,
-    QKeySequence,
     QPainter,
-    QShortcut,
     QTextCursor,
     QTextDocument,
     QTextFormat,
 )  # fmt: skip
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileIconProvider,
     QFileSystemModel,
     QInputDialog,
@@ -37,11 +36,13 @@ from PySide6.QtWidgets import (
 
 from .attach import Part
 from .highlight import Highlighter, language_for
+from .menus import EditBar
 from .theme import C, badge, button, close_button, code_font, label, panel, row
 from .tools import decode
 from .ui import clean
 
 MAX_SIZE = 10_000_000
+KEEP = QTextCursor.MoveMode.KeepAnchor
 
 
 class Gutter(QWidget):
@@ -101,6 +102,11 @@ class CodeView(QPlainTextEdit):
         super().resizeEvent(event)
         self._fit()
 
+    def go_to(self, line: int) -> None:
+        """Lines count from 1."""
+        self.setTextCursor(QTextCursor(self.document().findBlockByNumber(line - 1)))
+        self.centerCursor()
+
     def tint(self, lines: dict[int, str]) -> None:
         """Colour whole lines."""
         out = []
@@ -115,8 +121,6 @@ class CodeView(QPlainTextEdit):
 
 class FileEditor(CodeView):
     """One open file. Encoding and line endings are kept as they were."""
-
-    asked_about = Signal()
 
     def __init__(self, path: Path) -> None:
         super().__init__(path)
@@ -155,8 +159,7 @@ class FileEditor(CodeView):
             end = next((i for i in range(most) if old[-1 - i] != new[-1 - i]), most)
             cursor = QTextCursor(self.document().findBlockByNumber(top))
             last = self.document().findBlockByNumber(len(old) - end - 1)
-            keep = QTextCursor.MoveMode.KeepAnchor
-            cursor.setPosition(last.position() + last.length() - 1, keep)
+            cursor.setPosition(last.position() + last.length() - 1, KEEP)
             cursor.insertText("\n".join(new[top : len(new) - end]))
         if not self._opened or self.document().toRawText().split("\u2029") != new:
             self.setPlainText(text)
@@ -167,14 +170,6 @@ class FileEditor(CodeView):
         if not self.textCursor().hasSelection():
             return Part(self.path)
         return Part(self.path, self._selected_blocks()[0] + 1, self._selected_lines())
-
-    def contextMenuEvent(self, event) -> None:
-        menu = self.createStandardContextMenu(event.pos())
-        menu.addSeparator()
-        what = "these lines" if self.textCursor().hasSelection() else "this file"
-        menu.addAction(f"Ask the assistant about {what}\tCtrl+L", self.asked_about.emit)
-        menu.exec(event.globalPos())
-        menu.deleteLater()
 
     def encoded(self) -> bytes:
         # toPlainText() would turn no-break spaces into spaces; toRawText() keeps them.
@@ -197,19 +192,75 @@ class FileEditor(CodeView):
 
     def keyPressEvent(self, event) -> None:
         cursor = self.textCursor()
-        tab = "\t" if self.language.key == "make" else " " * self.language.indent
         if event.key() == Qt.Key.Key_Tab and cursor.hasSelection():
-            self._each_line(lambda line: tab + line if line else line)
+            self.indent()
         elif event.key() == Qt.Key.Key_Tab:
-            self.insertPlainText(tab)
+            self.insertPlainText(self._tab())
         elif event.key() == Qt.Key.Key_Backtab:
-            self._each_line(lambda s: re.sub(rf"^(\t| {{1,{self.language.indent}}})", "", s))
+            self.unindent()
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers():
             before = cursor.block().text()[: cursor.positionInBlock()]
             super().keyPressEvent(event)
             self.insertPlainText(re.match(r"[ \t]*", before)[0])
         else:
             super().keyPressEvent(event)
+
+    def _tab(self) -> str:
+        return "\t" if self.language.key == "make" else " " * self.language.indent
+
+    def indent(self) -> None:
+        self._each_line(lambda line: self._tab() + line if line else line)
+
+    def unindent(self) -> None:
+        self._each_line(lambda s: re.sub(rf"^(\t| {{1,{self.language.indent}}})", "", s))
+
+    def duplicate_lines(self) -> None:
+        """Put a copy below the selected lines, and select the same part of it."""
+        lines, last = self._selected_lines(), self._selected_blocks()[1]
+        self._put(last, last, [self.document().findBlockByNumber(last).text(), *lines], lines)
+
+    def move_lines_up(self) -> None:
+        first, last = self._selected_blocks()
+        if first:
+            above = self.document().findBlockByNumber(first - 1).text()
+            self._put(first - 1, last, [*self._selected_lines(), above], [above], back=True)
+
+    def move_lines_down(self) -> None:
+        first, last = self._selected_blocks()
+        if last + 1 < self.blockCount():
+            below = self.document().findBlockByNumber(last + 1).text()
+            self._put(first, last + 1, [below, *self._selected_lines()], [below])
+
+    def delete_lines(self) -> None:
+        first, last = self._selected_blocks()
+        cursor = self._lines(first, last)
+        if last + 1 < self.blockCount():
+            cursor.movePosition(QTextCursor.MoveOperation.NextBlock, KEEP)
+        elif first:
+            end = cursor.position()
+            cursor.setPosition(cursor.selectionStart() - 1)
+            cursor.setPosition(end, KEEP)
+        cursor.removeSelectedText()
+
+    def _lines(self, first: int, last: int) -> QTextCursor:
+        """A cursor that selects whole lines, without the end of the last one."""
+        cursor = QTextCursor(self.document().findBlockByNumber(first))
+        block = self.document().findBlockByNumber(last)
+        cursor.setPosition(block.position() + block.length() - 1, KEEP)
+        return cursor
+
+    def _put(self, first: int, last: int, lines: list, moved: list, back: bool = False) -> None:
+        """Replace lines, and move the selection by the size of the lines in `moved`."""
+        cursor = self.textCursor()
+        spots = cursor.anchor(), cursor.position()
+        # Qt counts some characters as two.
+        step = sum(len(s.encode("utf-16-le")) // 2 + 1 for s in moved) * (-1 if back else 1)
+        self._lines(first, last).insertText("\n".join(lines))
+        end = self.document().characterCount() - 1
+        cursor = self.textCursor()
+        cursor.setPosition(min(spots[0] + step, end))
+        cursor.setPosition(min(spots[1] + step, end), KEEP)
+        self.setTextCursor(cursor)
 
     def toggle_comment(self) -> None:
         mark = self.language.comment
@@ -240,11 +291,7 @@ class FileEditor(CodeView):
             block = self.document().findBlockByNumber(i)
             new = change(block.text())
             if new != block.text():
-                cursor.setPosition(block.position())
-                cursor.movePosition(
-                    QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor
-                )
-                cursor.insertText(new)
+                self._lines(i, i).insertText(new)
         cursor.endEditBlock()
 
 
@@ -302,6 +349,7 @@ class EditorPane(QWidget):
         super().__init__()
         self.root: Path | None = None
         self.diff: DiffView | None = None
+        self.wrap = False
 
         self.model = QFileSystemModel(self)
         self.model.setIconProvider(Icons())
@@ -324,19 +372,35 @@ class EditorPane(QWidget):
         self.tabs.setIconSize(QSize(34, 16))
         self.tabs.currentChanged.connect(lambda *_: self.changed.emit())
 
-        self.find_box = QLineEdit()
+        self.find_box, self.replace_box = QLineEdit(), QLineEdit()
         self.find_box.setPlaceholderText("Find")
         self.find_box.returnPressed.connect(self.find)
-        self.find_bar = panel(
-            "strip",
+        self.find_box.textEdited.connect(lambda *_: self.found.setText(""))
+        self.replace_box.setPlaceholderText("Replace with")
+        self.replace_box.returnPressed.connect(self.replace)
+        self.found = label(dim=True)
+        self.found.setMinimumWidth(80)
+        self.match_case, self.whole_words = QCheckBox("Match case"), QCheckBox("Whole words")
+        self.replace_row = QWidget()
+        self.replace_row.setLayout(
             row(
-                self.find_box,
-                button("Next", self.find),
-                button("Previous", lambda: self.find(back=True)),
-                button("Close", self._hide_find),
-                margins=(10, 6, 10, 6),
-            ),
+                self.replace_box,
+                button("Replace", self.replace),
+                button("Replace all", self.replace_all),
+            )
         )
+        bars = QVBoxLayout()
+        bars.setContentsMargins(10, 6, 10, 6)
+        bars.addLayout(
+            row(
+                self.find_box, self.found, button("Previous", self.find_back),
+                button("Next", self.find), button("Close", self.hide_find),
+            )
+        )  # fmt: skip
+        options = row(self.match_case, self.whole_words, self.replace_row, None, spacing=14)
+        options.setStretch(2, 1000)
+        bars.addLayout(options)
+        self.find_bar = panel("strip", bars)
         self.find_bar.hide()
 
         files = QVBoxLayout()
@@ -356,27 +420,19 @@ class EditorPane(QWidget):
         splitter.addWidget(side)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([215, 800])
-        outer = row(splitter)
-        self.setLayout(outer)
-
-        for keys, action in (
-            (QKeySequence.StandardKey.Save, self.save),
-            ("Ctrl+Shift+S", self.save_all),
-            (QKeySequence.StandardKey.Find, self._show_find),
-            ("F3", self.find),
-            ("Shift+F3", lambda: self.find(back=True)),
-            ("Ctrl+/", self._comment),
-            ("Ctrl+L", self._ask_about),
-            ("Ctrl+W", lambda: self.close_tab(self.tabs.currentIndex())),
-        ):
-            shortcut = QShortcut(QKeySequence(keys), self)
-            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            shortcut.activated.connect(action)
+        self.bar = EditBar(self)
+        self.changed.connect(self._refresh)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self.bar)
+        outer.addWidget(splitter, 1)
 
     # --- project ----------------------------------------------------------------------
 
     def set_project(self, root: Path) -> None:
         self.root = root
+        self.bar.refresh()
         self.model.setRootPath(str(root))
         self.tree.setModel(self.model)
         self.tree.setRootIndex(self.model.index(str(root)))
@@ -397,14 +453,15 @@ class EditorPane(QWidget):
         if folder is not chosen:
             menu.addAction("Send along with the request", lambda: self.attach.emit(Part(chosen)))
             menu.addSeparator()
-        for text, make in (("New file...", self._new_file), ("New folder...", self._new_folder)):
+        for text, make in (("New file...", self.new_file), ("New folder...", self.new_folder)):
             action = QAction(text, menu)
             action.triggered.connect(lambda _=False, make=make: make(folder))
             menu.addAction(action)
         menu.exec(self.tree.viewport().mapToGlobal(point))
 
     def _ask_name(self, title: str, folder: Path) -> Path | None:
-        name, ok = QInputDialog.getText(self, title, "Name:")
+        where = "the project folder" if folder == self.root else folder.name
+        name, ok = QInputDialog.getText(self, title, f"Name, in {where}:")
         name = name.strip()
         if not ok or not name:
             return None
@@ -414,8 +471,13 @@ class EditorPane(QWidget):
             return None
         return path
 
-    def _new_file(self, folder: Path) -> None:
-        if path := self._ask_name("New file", folder):
+    def _folder(self) -> Path:
+        """Where a new file goes: next to the one that is open."""
+        editor = self.current()
+        return editor.path.parent if editor else self.root
+
+    def new_file(self, folder: Path | None = None) -> None:
+        if path := self._ask_name("New file", folder or self._folder()):
             try:
                 path.touch(exist_ok=False)
             except OSError as e:
@@ -423,8 +485,8 @@ class EditorPane(QWidget):
             else:
                 self.open(path)
 
-    def _new_folder(self, folder: Path) -> None:
-        if path := self._ask_name("New folder", folder):
+    def new_folder(self, folder: Path | None = None) -> None:
+        if path := self._ask_name("New folder", folder or self._folder()):
             try:
                 path.mkdir()
             except OSError as e:
@@ -463,7 +525,12 @@ class EditorPane(QWidget):
             self.tabs.tabBar().setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
             editor.document().modificationChanged.connect(lambda *_: self._title(editor))
             editor.cursorPositionChanged.connect(self.changed.emit)
-            editor.asked_about.connect(self._ask_about)
+            editor.selectionChanged.connect(self.bar.refresh)
+            editor.document().undoAvailable.connect(lambda *_: self.bar.refresh())
+            editor.document().redoAvailable.connect(lambda *_: self.bar.refresh())
+            editor.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            editor.customContextMenuRequested.connect(lambda at: self._right_click(editor, at))
+            self._wrap(editor)
             self._title(editor)
         self.tabs.setCurrentWidget(editor)
         editor.setFocus()
@@ -557,6 +624,8 @@ class EditorPane(QWidget):
     def show_diff(self, path: Path, before: str, after: str) -> DiffView:
         self.close_diff()
         self.diff = DiffView(path, before, after)
+        self.diff.selectionChanged.connect(self.bar.refresh)
+        self._wrap(self.diff)
         editor = self.editor_for(path)
         index = self.tabs.indexOf(editor) + 1 if editor else self.tabs.count()
         name = clean(path.name).replace("&", "&&")
@@ -571,37 +640,144 @@ class EditorPane(QWidget):
             self.diff.deleteLater()
             self.diff = None
 
-    # --- find -------------------------------------------------------------------------
+    # --- editing ----------------------------------------------------------------------
 
-    def _show_find(self) -> None:
+    def on(self, name: str):
+        """A function that does something with the file that is open."""
+
+        def act() -> None:
+            tab = self.tabs.currentWidget()
+            if hasattr(tab, name):
+                getattr(tab, name)()
+                tab.setFocus()
+
+        return act
+
+    def _refresh(self) -> None:
+        self.bar.refresh()
+        self.replace_row.setEnabled(self.current() is not None)
+
+    def _right_click(self, editor: FileEditor, at) -> None:
+        menu = self.bar.right_click_menu()
+        menu.exec(editor.viewport().mapToGlobal(at))
+        menu.deleteLater()
+
+    def close_current(self) -> None:
+        self.close_tab(self.tabs.currentIndex())
+
+    def _wrap(self, view: CodeView) -> None:
+        modes = QPlainTextEdit.LineWrapMode
+        view.setLineWrapMode(modes.WidgetWidth if self.wrap else modes.NoWrap)
+
+    def toggle_wrap(self) -> None:
+        self.wrap = not self.wrap
+        self.bar.actions_["wrap"].setChecked(self.wrap)
+        for i in range(self.tabs.count()):
+            self._wrap(self.tabs.widget(i))
+
+    def go_to_line(self) -> None:
+        if tab := self.tabs.currentWidget():
+            now, last = tab.textCursor().blockNumber() + 1, tab.blockCount()
+            line, ok = QInputDialog.getInt(self, "Go to line", f"Line, 1 to {last}:", now, 1, last)
+            if ok:
+                tab.go_to(line)
+                tab.setFocus()
+
+    def ask_about(self) -> None:
+        if editor := self.current():
+            self.attach.emit(editor.part())
+
+    # --- find and replace -------------------------------------------------------------
+
+    def show_find(self, replace: bool = False) -> None:
         self.find_bar.show()
-        editor = self.tabs.currentWidget()
-        if editor and "\u2029" not in (text := editor.textCursor().selectedText()) and text:
+        self.replace_row.setVisible(replace)
+        self.found.setText("")
+        tab = self.tabs.currentWidget()
+        if tab and "\u2029" not in (text := tab.textCursor().selectedText()) and text:
             self.find_box.setText(text)
         self.find_box.setFocus()
         self.find_box.selectAll()
 
-    def _hide_find(self) -> None:
+    def show_replace(self) -> None:
+        self.show_find(replace=True)
+
+    def hide_find(self) -> None:
         self.find_bar.hide()
-        if editor := self.tabs.currentWidget():
-            editor.setFocus()
+        if tab := self.tabs.currentWidget():
+            tab.setFocus()
+
+    def _sought(self) -> QRegularExpression:
+        # Qt's own search for whole words finds clk in clk_en.
+        text = QRegularExpression.escape(self.find_box.text())
+        options = QRegularExpression.PatternOption
+        flags = options.UseUnicodePropertiesOption
+        if not self.match_case.isChecked():
+            flags |= options.CaseInsensitiveOption
+        if self.whole_words.isChecked():
+            text = rf"(?<!\w){text}(?!\w)"
+        return QRegularExpression(text, flags)
+
+    def _flags(self) -> QTextDocument.FindFlag:
+        """Qt goes by this, whatever the expression says."""
+        case = self.match_case.isChecked()
+        return QTextDocument.FindFlag.FindCaseSensitively if case else QTextDocument.FindFlag(0)
 
     def find(self, back: bool = False) -> None:
-        editor, text = self.tabs.currentWidget(), self.find_box.text()
-        if not editor or not text:
+        tab = self.tabs.currentWidget()
+        if not tab or not self.find_box.text():
             return
-        flags = QTextDocument.FindFlag.FindBackward if back else QTextDocument.FindFlag(0)
-        if not editor.find(text, flags):  # wrap around
-            cursor = editor.textCursor()
+        sought, flags = self._sought(), self._flags()
+        if back:
+            flags |= QTextDocument.FindFlag.FindBackward
+        if not tab.find(sought, flags):  # wrap around
+            cursor = tab.textCursor()
             move = QTextCursor.MoveOperation
-            editor.moveCursor(move.End if back else move.Start)
-            if not editor.find(text, flags):
-                editor.setTextCursor(cursor)
+            tab.moveCursor(move.End if back else move.Start)
+            if not tab.find(sought, flags):
+                tab.setTextCursor(cursor)
+                self.found.setText("Not found")
+                return
+        self._count(tab, sought)
 
-    def _ask_about(self) -> None:
-        if editor := self.current():
-            self.attach.emit(editor.part())
+    def find_back(self) -> None:
+        self.find(back=True)
 
-    def _comment(self) -> None:
-        if editor := self.current():
-            editor.toggle_comment()
+    def _count(self, tab: CodeView, sought: QRegularExpression) -> None:
+        """Show which one of how many is selected."""
+        here, total, number = tab.textCursor().selectionStart(), 0, 0
+        matches = sought.globalMatch(tab.document().toRawText())
+        while matches.hasNext() and total < 9999:
+            total += 1
+            if matches.next().capturedStart() == here:
+                number = total
+        more = "+" if matches.hasNext() else ""
+        self.found.setText(f"{number or '?'} of {total}{more}")
+
+    def replace(self) -> None:
+        """Replace the match that is selected, and go to the next one."""
+        editor = self.current()
+        if not editor or not self.find_box.text():
+            return
+        cursor = editor.textCursor()
+        match = editor.document().find(self._sought(), cursor.selectionStart(), self._flags())
+        places = (cursor.selectionStart(), cursor.selectionEnd())
+        if cursor.hasSelection() and places == (match.selectionStart(), match.selectionEnd()):
+            cursor.insertText(self.replace_box.text())
+        self.find()
+
+    def replace_all(self) -> None:
+        editor = self.current()
+        if not editor or not self.find_box.text():
+            return
+        sought, new, count = self._sought(), self.replace_box.text(), 0
+        whole = QTextCursor(editor.document())
+        whole.beginEditBlock()  # one Ctrl+Z takes all of it back
+        flags = self._flags()
+        match = editor.document().find(sought, 0, flags)
+        while not match.isNull():
+            match.insertText(new)
+            count += 1
+            match = editor.document().find(sought, match.position(), flags)
+        whole.endEditBlock()
+        self.found.setText(f"{count} replaced" if count else "Not found")

@@ -20,6 +20,9 @@ if (q.has("late")) {
     b.onclick = () => { document.getElementById("f").requestSubmit(); b.remove(); }; slot.after(b);
   });
 }
+// ?draft: like duck.ai's "Draft" cards, a finished reply is in a field that can be changed.
+// ?trusted: the message box takes only what the browser itself enters.
+if (q.has("trusted")) box.addEventListener("input", (e) => { if (!e.isTrusted) box.value = ""; });
 // ?formatted: like llama.cpp's page. Messages are shown as formatted text, the placeholder is
 // real text in the box, "Processing..." stands in for the reply, and Send turns into Stop.
 const formatted = q.has("formatted"), send = document.querySelector("[type=submit]");
@@ -37,12 +40,26 @@ const lazy = q.has("lazy");
 // ?stuck: that status stays on for good.
 const pauses = q.has("pauses"), status = document.createElement("div");
 status.setAttribute("role", "status"); if (pauses) document.body.append(status);
+// ?lines: like duck.ai. Each line of code is a block of its own, and a blank one holds a line
+// break. ?lines=empty: a blank one holds nothing. ?lines=br: it holds a <br>.
+// ?actions: buttons under a finished reply, one of them with a label.
+const lines = q.get("lines");
+function code(text) {
+  const n = document.createElement("pre");
+  if (lines === null) { n.textContent = text; return n; }
+  const c = document.createElement("code"); n.append(c);
+  c.append(...text.replace(/\n$/, "").split("\n").map((t) => {
+    const l = document.createElement("span"), w = document.createElement("span"); l.style.display = "block"; w.textContent = t;
+    if (t) l.append(w); else if (lines === "br") l.append(document.createElement("br")); else if (lines !== "empty") l.textContent = "\n";
+    return l; }));
+  return n;
+}
 const log = document.getElementById("log"), stop = document.getElementById("stop");
 function turn(who) { const d = document.createElement("div"); d.className = "turn " + (who === "user" ? "from-me" : "from-it");
   if (!q.has("plain")) d.dataset.role = who;
   const b = document.createElement("div"); b.className = "body"; d.append(b); log.append(d); return b; }
 function render(el, text) { el.replaceChildren(...text.split(/^~~~~$\n?/m).map((t, i) => {
-  const n = document.createElement(i % 2 ? "pre" : "p"); n.textContent = t;
+  const n = i % 2 ? code(t) : document.createElement("p"); if (!(i % 2)) n.textContent = t;
   if (!formatted || !(i % 2)) return n;
   const w = document.createElement("div"); w.append(bar("TEXT"), n); return w; }));
   if (formatted) el.append(bar("30 tokens"));
@@ -84,6 +101,8 @@ document.getElementById("f").onsubmit = async (ev) => {
   }
   for (let i = pauses ? full.length : 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(requestAnimationFrame); }
   if (pauses) { render(el, full); if (!q.has("stuck")) status.textContent = "Response complete"; }
+  if (q.has("draft")) { el.innerHTML = '<section><header><span>Draft</span><button type="button">Copy</button></header><textarea></textarea></section>'; el.querySelector("textarea").value = full; }
+  if (q.has("actions")) el.insertAdjacentHTML("beforeend", '<div><button type="button">\u29c9</button><button type="button"><i></i><span>2nd Opinion</span></button></div>');
   stop.disabled = true; document.getElementById("stop2")?.replaceWith(send);
 };
 </script>

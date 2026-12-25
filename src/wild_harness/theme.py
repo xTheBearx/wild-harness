@@ -69,6 +69,19 @@ QLineEdit, QSpinBox, QDoubleSpinBox { background: %(raised)s; border: 1px solid 
   border: 0; border-bottom: 2px solid transparent; }
 #maintabs::tab:selected { background: transparent; color: %(text)s;
   border-bottom: 2px solid %(accent)s; }
+QMenuBar { background: transparent; }
+QMenuBar::item { background: transparent; padding: 5px 9px; border-radius: 4px; }
+QMenuBar::item:selected { background: %(raised)s; }
+QMenuBar::item:disabled, QMenu::item:disabled { color: %(comment)s; }
+QMenu::separator { height: 1px; background: %(line)s; margin: 4px 0; }
+QToolBar { background: transparent; border: 0; spacing: 2px; }
+QToolBar::separator { background: %(line)s; width: 1px; margin: 5px 5px; }
+QToolBar QToolButton { background: transparent; border: 1px solid transparent;
+  border-radius: 4px; padding: 4px; }
+QToolBar #qt_toolbar_ext_button { padding: 0; }
+QToolBar QToolButton:hover { background: %(raised)s; border-color: %(line)s; }
+QToolBar QToolButton:pressed { background: %(current)s; }
+QToolBar QToolButton:checked { border-color: %(accent)s; }
 QTabWidget::pane { border: 0; }
 QTabBar { background: %(bg)s; }
 QTabBar::tab { background: %(bg)s; color: %(dim)s; padding: 7px 12px;

@@ -232,6 +232,16 @@ async def test_edit_with_other_spaces_and_tabs(tmp_path):
 
 def test_fit_refuses_unclear_indentation():
     assert fit("  a\n    b\n", "a\nb", "a\nc") is None  # the AI dropped the structure
+    # Blank lines that the AI or the page dropped or added.
+    text = "import os\n\n\nprint(1)\nx = 1\n"
+    for gap in ("\n", "\n\n", "\n\n\n\n\n"):
+        old = f"import os{gap}print(1)"
+        assert fit(text, old, old + "\nprint(2)") == text.replace("x", "print(2)\nx")
+    assert fit(text, "import os\n\nprint(1)", "import os\n\nimport re") == (
+        "import os\n\nimport re\nx = 1\n"
+    )
+    assert fit(text, "import os\n\nx = 1", "y") is None
+    assert fit("a\n\n\nb\na\n\n\nb\n", "a\nb", "c") is None  # two places
     assert fit("  a\n    b\n", "\ta\n\t\tb", "\ta\n\t\tc\n\t\t\td") == "  a\n    c\n      d\n"
 
 
@@ -510,6 +520,10 @@ async def test_an_ai_that_only_promises_is_asked_once(project):
     with pytest.raises(ToolError, match="even when asked again"):
         await Agent(chat, NoMcp(), project, FakeUI()).turn("Fix it")
     assert chat.sent == ["Fix it", GO_ON] and chat.rested
+
+    chat = FakeChat(["", ""])
+    with pytest.raises(ToolError, match="answers nothing"):
+        await Agent(chat, NoMcp(), project, FakeUI()).turn("Fix it")
 
 
 def test_a_saved_place_gets_places_found_since():

@@ -87,6 +87,38 @@ def _words(line: str) -> str:
     return " ".join(line.split())
 
 
+def _spaced(lines: list[str], old: list[str], new: list[str]) -> tuple[str, str] | None:
+    """The same edit with as many blank lines between its lines as the file has.
+
+    AIs and chat pages often drop or add blank lines. None if this gives no single place.
+    """
+
+    def full(part: list[str]) -> list[int]:
+        return [i for i, line in enumerate(part) if line.strip()]
+
+    there, wanted, result = full(lines), full(old), full(new)
+    size = len(wanted)
+    if size < 2 or wanted[0] or wanted[-1] != len(old) - 1:
+        return None
+    keys, sought = [_words(lines[i]) for i in there], [_words(old[i]) for i in wanted]
+    places = [i for i in range(len(there) - size + 1) if keys[i : i + size] == sought]
+    if len(places) != 1:
+        return None
+    at = there[places[0] : places[0] + size]
+    gaps: dict[tuple[str, str, int], int] = {}
+    out = [old[0]]
+    for a, b, x, y in zip(wanted, wanted[1:], at, at[1:], strict=False):
+        if gaps.setdefault((old[a], old[b], b - a), y - x) != y - x:
+            return None
+        out += [""] * (y - x - 1) + [old[b]]
+    if out == old:
+        return None
+    fresh = new[: result[0] + 1] if result else new
+    for a, b in zip(result, result[1:], strict=False):
+        fresh += [""] * (gaps.get((new[a], new[b], b - a), b - a) - 1) + [new[b]]
+    return "\n".join(out), "\n".join(fresh + (new[result[-1] + 1 :] if result else []))
+
+
 def fit(text: str, old: str, new: str) -> str | None:
     """Make an edit whose old lines differ from the file only in spaces and tabs.
 
@@ -98,6 +130,8 @@ def fit(text: str, old: str, new: str) -> str | None:
         return None
     keys, sought, size = [_words(x) for x in lines], [_words(w) for w in wanted], len(wanted)
     places = [i for i in range(len(lines) - size + 1) if keys[i : i + size] == sought]
+    if not places and (edit := _spaced(lines, wanted, new.split("\n"))):
+        return fit(text, *edit)
     if len(places) != 1:
         return None
     have = lines[places[0] : places[0] + size]
