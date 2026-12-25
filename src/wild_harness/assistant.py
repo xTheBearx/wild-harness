@@ -321,14 +321,22 @@ class AssistantPanel(QFrame):
             self._card = None
         self._refresh()
 
-    def show_press_send(self, wanted: bool) -> None:
+    def show_press_send(self, wanted: bool, name: str = "") -> None:
+        """Ask the user to press send on the page, or the button for the rest of an answer."""
         if self._send_card:
             self._send_card.deleteLater()
             self._send_card = None
         if wanted:
-            text = label("Press the website's send button to continue.", dim=True)
+            title = "The answer was cut off" if name else "Message ready in the browser"
+            text = label(
+                f'Press "{clean(name)}" on the website for the rest. To use the answer as it is, '
+                'press Stop and then "Read latest reply".'
+                if name
+                else "Press the website's send button to continue.",
+                dim=True,
+            )
             text.setWordWrap(True)
-            title = label("Message ready in the browser", strong=True)
+            title = label(title, strong=True)
             self._send_card = self._add(self._boxed("card", title, text))
 
     def show_copied(self, wanted: bool) -> None:

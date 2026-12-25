@@ -15,12 +15,15 @@ from .protocol import (
     ATTACHED,
     CLOSING,
     GO_ON,
+    IN_PANEL,
     INSTRUCTIONS,
+    NOT_SHOWN,
     Call,
     is_sample,
     parse_reply,
     promises,
     prose,
+    unread,
 )
 from .record import first_sentence, note
 from .tools import ProjectTools, Tool, ToolError, check_args, is_secret, numbered, pick_lines
@@ -249,25 +252,18 @@ class Agent:
                 self.ui.activity(found, reply.text)
             if shown := prose(reply.text):
                 self.ui.say(shown)
-            stuck = not calls and (not shown or promises(shown))
-            if stuck:
-                note("turn", "the AI only promised to act" if shown else "the answer is empty")
-            if stuck and may_ask:
-                what = "only said what it will do" if shown else "gave an empty answer"
-                self.ui.activity(f"It {what}, so it is asked to do it now", GO_ON)
+            what, message = ("", "") if calls else self._stuck(reply, shown)
+            if message:
+                note("turn", f"the AI {what}")
+            if message and may_ask:
+                self.ui.activity(f"It {what}, so it is asked to do it now", message)
                 may_ask, asked, reply = False, True, None
-                await self.chat.send(GO_ON)
+                await self.chat.send(message)
                 continue
             if not calls:
                 await self.chat.rest()
-                if asked and stuck:
-                    what = (
-                        "says what it will do, but does not do it" if shown else "answers nothing"
-                    )
-                    raise ToolError(
-                        f"The AI {what}, even when asked again. Try again in a new chat, or choose "
-                        "a stronger model on the website."
-                    )
+                if asked and message:
+                    raise ToolError(self._gave_up(message, shown))
                 return
             may_ask, asked, reply = True, False, None
             step += 1
@@ -276,6 +272,36 @@ class Agent:
             ):
                 return
             await self.chat.send(await self._run_all(calls))
+
+    @staticmethod
+    def _stuck(reply: Reply, shown: str) -> tuple[str, str]:
+        """What is wrong with a reply without a tool call that seems to need one, and what to
+        tell the AI. Both are empty if nothing is."""
+        if reply.panel:
+            return "put its answer in a side panel of the website", IN_PANEL
+        if any(map(unread, (reply.text, *reply.blocks))):
+            return "wrote text that the website does not show in full", NOT_SHOWN
+        if not shown:
+            return "gave an empty answer", GO_ON
+        if promises(shown):
+            return "only said what it will do", GO_ON
+        return "", ""
+
+    @staticmethod
+    def _gave_up(message: str, shown: str) -> str:
+        if message == IN_PANEL:
+            return (
+                "The AI keeps writing in a side panel of the website, and nothing there reaches "
+                "your project. Turn that feature off on the website (it may be called canvas or "
+                "artifacts), or try again in a new chat."
+            )
+        if message == NOT_SHOWN:
+            return "The website does not show all of the AI's text. Ask for smaller changes."
+        what = "says what it will do, but does not do it" if shown else "answers nothing"
+        return (
+            f"The AI {what}, even when asked again. Try again in a new chat, or choose a stronger "
+            "model on the website."
+        )
 
     async def _run_all(self, calls: list[Call]) -> str:
         calls, dropped = calls[:10], calls[10:]

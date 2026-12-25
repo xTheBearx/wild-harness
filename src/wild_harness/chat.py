@@ -9,7 +9,7 @@ from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
 from .driver import BrowserError, Driver, PageBusy
-from .protocol import OWN_TEXT, incomplete, parse
+from .protocol import OWN_TEXT, incomplete, parse, unread
 from .record import note
 from .sites import BUILTIN, Site
 from .tools import Change
@@ -36,6 +36,7 @@ class Reply:
     text: str
     blocks: list[str]
     other: bool = False  # not the answer to the last message, but one the user got on the page
+    panel: str = ""  # what the AI put next to the chat, in a canvas or the like
 
 
 class Chat:
@@ -50,6 +51,8 @@ class Chat:
         self._sent: list[str] = []  # the start of each message sent in this chat
         self._resting: str | None = None  # the last reply once the turn is over, else None
         self._late: tuple[dict, float] | None = None  # such an answer, and since when it is there
+        self._as_is = False  # the user wants the reply that is there, even if it is cut off
+        self._told = False  # the user was asked to press the page's button for the rest
         self.introduced = False  # the AI has been given its instructions in this chat
         self.shown: dict[str, str] = {}  # attached files, as the AI last got them whole
         self.switched: list[Change] = []  # undone or made again since the last request
@@ -259,6 +262,8 @@ class Chat:
         elif not self._late or self._late[0] != now:
             self._late = (now, time.monotonic())
         elif time.monotonic() - self._late[1] >= self._pause(state, now["text"]):
+            if unread(now["text"]):
+                now = await self._read()
             await self.rest()
             if not self._is_mine(now["text"]):
                 return Reply(now["text"], now["blocks"], other=True)
@@ -358,7 +363,7 @@ class Chat:
         return state
 
     async def wait_reply(self) -> Reply:
-        started = time.monotonic()
+        started, self._told = time.monotonic(), False
         try:
             reply = await self._wait_reply()
             reply.other = await self._unsent()
@@ -369,6 +374,7 @@ class Chat:
             )
             return reply
         finally:
+            self._as_is = False
             self.ui.press_send(False)
 
     async def _unsent(self) -> bool:
@@ -394,12 +400,58 @@ class Chat:
 
     def _pause(self, state: dict, text: str) -> float:
         """How long the text must stay the same before the reply is taken as finished."""
+        if state.get("more"):  # the page offers to continue, so it has stopped
+            return self.site.stable_seconds
         if state["writing"]:  # the page says so, but such signs can also be left on
             return self.site.stable_seconds * 20
         # An unfinished tool call means the AI is probably still writing, and the user's own
         # words mean that it has probably not begun.
         early = incomplete(text) or letters(text) == letters(self._message)
         return self.site.stable_seconds * (10 if early else 1)
+
+    # --- reading a reply --------------------------------------------------------------
+
+    async def _read(self) -> dict:
+        """The last reply in full. Code editors draw only the lines in view, so those are
+        scrolled through first."""
+        for step in range(600):
+            if not await self._call("unroll", self._selectors, self._message, step == 0):
+                break
+            await asyncio.sleep(0.1)
+        return await self._call("read", self._selectors, self._message)
+
+    async def _continued(self, state: dict, heads: list[tuple[int, dict]]) -> bool:
+        """Get the rest of an answer that was cut off. Returns whether it was asked for."""
+        if len(heads) >= 20:
+            return False
+        heads.append((state["count"], await self._read()))
+        # A bare "Continue" can also mean that the user agrees to something.
+        clear = " " in state["more"] or incomplete(state["text"])
+        if self.site.submit == "auto" and clear:
+            await asyncio.sleep(max(0, self._last_send + self.site.min_delay - time.monotonic()))
+            if await self._call("pressMore", self._selectors, self.site.hosts):
+                self._last_send = time.monotonic()
+                self.note(f'the answer was cut off, so "{state["more"]}" was pressed')
+                return True
+        self.note(f'the answer was cut off, and the user is asked to press "{state["more"]}"')
+        self._told = True
+        self.ui.press_send(True, state["more"])
+        await self.driver.show()
+        return True
+
+    def _joined(self, count: int, data: dict, heads: list[tuple[int, dict]]) -> dict:
+        """The whole answer, also if the page put the rest in a reply of its own."""
+        for number, head in reversed(heads):
+            if count == number or letters(data["text"]).startswith(letters(head["text"])[:200]):
+                continue  # it is in the same reply
+            if incomplete(head["text"]):
+                return head  # the two halves of a call may not fit, so the AI has to repeat it
+            data = {
+                "text": f"{head['text']}\n{data['text']}",
+                "blocks": head["blocks"] + data["blocks"],
+                "panel": data.get("panel") or head.get("panel", ""),
+            }
+        return data
 
     async def _find_place(self) -> bool:
         """Replace a place for replies that turned out to hold the user's own messages."""
@@ -486,9 +538,11 @@ class Chat:
                 return reply
             if again:
                 self._baseline = (-1, "")
-        last = self._baseline
+        last, beside = self._baseline, None
         since = looked = time.monotonic()
         started = False
+        heads: list[tuple[int, dict]] = []  # what there was each time the answer was cut off
+        cut = None  # what the page showed when the rest was asked for
         while True:
             await asyncio.sleep(0.3)
             idle = time.monotonic() - since
@@ -505,17 +559,26 @@ class Chat:
             now = (state["count"], state["text"])
             if not started and now != self._baseline and await self._touched_up(now):
                 self._baseline = last = now
-            if now != last or state["busy"]:
+            if now != last or state["busy"] or state.get("beside", 0) != beside:
                 if not started and (now != self._baseline or state["busy"]):
                     started = True
                     self.ui.press_send(False)
-                last, since = now, time.monotonic()
+                if self._told and (now != last or state["busy"]):
+                    self._told = False
+                    self.ui.press_send(False)
+                last, beside, since = now, state.get("beside", 0), time.monotonic()
+            elif now == cut and (self._told or idle < 20):
+                continue  # the rest has yet to come
             elif now != self._baseline and now[1].strip():
                 if idle >= self._pause(state, now[1]):
                     try:
                         if state["writing"]:
                             await self._call("ignoreSigns")
-                        data = await self._call("read", self._selectors)
+                        if state.get("more") and not self._as_is and now != cut:
+                            if await self._continued(state, heads):
+                                cut, since = now, time.monotonic()
+                                continue
+                        data = self._joined(now[0], await self._read(), heads)
                     except PageBusy:
                         continue
                     if self._is_mine(data["text"]):
@@ -532,15 +595,23 @@ class Chat:
                             self.note("the place for replies holds the user's message")
                             self.site.reply = ""  # learn it as on a new website
                         return await self._wait_reply(again=True)
-                    if "@@tool" not in data["text"] and (missed := await self._missed()):
-                        return missed
+                    if "@@tool" not in data["text"]:
+                        if "@@tool" in data.get("panel", ""):
+                            data["blocks"] = [data.pop("panel")]
+                        elif missed := await self._missed():
+                            return missed
                     self._waiting = False
                     return Reply(**data)
             elif now != self._baseline and state["empty"] and idle >= self._pause(state, "") * 3:
+                # There are only buttons: those for a finished reply, or one that opens a panel.
+                try:
+                    data = await self._read()
+                except PageBusy:
+                    continue
                 if missed := await self._missed():
                     return missed
                 self._waiting = False
-                return Reply("", [])  # there are only the page's buttons for a finished reply
+                return Reply(**data)
             elif idle > self.site.stable_seconds and time.monotonic() - looked > 3:
                 # Nothing where replies should be. A tool call elsewhere shows where they are.
                 looked = time.monotonic()
@@ -556,4 +627,5 @@ class Chat:
 
     def accept_current(self) -> None:
         """Make the next wait_reply() take whatever reply is on the page now."""
+        self._as_is = True
         self._baseline = (-1, "")

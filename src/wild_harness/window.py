@@ -825,11 +825,12 @@ class MainWindow(QMainWindow):
         card.refresh()
         self.backend.switched([c for c in changes if c in done])
 
-    def _press_send(self, wanted: bool) -> None:
-        self.assistant.show_press_send(wanted)
+    def _press_send(self, wanted: bool, name: str) -> None:
+        self.assistant.show_press_send(wanted, name)
         if wanted:
             self.show_chat()
-            self._say("Waiting for you to press send on the page")
+            what = f'"{name}"' if name else "send"
+            self._say(f"Waiting for you to press {what} on the page")
         else:
             self._say("Waiting for the AI")
 

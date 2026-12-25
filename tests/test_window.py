@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from wild_harness import window as window_module
 from wild_harness.assistant import ChangesCard
@@ -513,6 +513,115 @@ def test_debug_log_describes_the_page_after_a_problem(make, server):
     text = log.text()
     assert "error    No reply arrived." in text and "Message box, in " in text
     assert "anyone there" not in text and "anyone there" in log.text(private=True)
+
+
+LONG = "\n".join(f"  x({n}) <= '1';" if n % 5 else "" for n in range(1, 120))
+WRITE_LONG = f'~~~~\n@@tool write_file\n{{"path": "long.vhd"}}\n@@content\n{LONG}\n@@end\n~~~~\n'
+
+
+@pytest.mark.parametrize("mode", ["editor", "panel", "panel&editor"])
+def test_code_in_an_editor_or_a_panel_is_read_in_full(make, server, project, mode):
+    w = make("?" + mode)
+    teach(w, server)
+    server.replies += ["Here is the file.\n" + WRITE_LONG + "Tell me what you think.", "Done."]
+    w.send("write it")
+    until(lambda: w.assistant.approval)
+    w.assistant.allow.emit(w.assistant.approval)
+    until(lambda: "Done." in log_text(w) and not w._busy)
+    assert (project / "long.vhd").read_text() == LONG + "\n"
+    assert w.site.reply == '[data-role="assistant"]' and "Here is the file." in log_text(w)
+    assert js(w, "document.querySelector('.cm-scroller')?.scrollTop ?? 0") == 0
+
+
+def test_answer_in_a_panel_without_a_call_is_asked_for_again(make, server):
+    w = make("?panel")
+    teach(w, server)
+    code = (
+        "I wrote it for you.\n~~~~\nentity counter is\n  port (clk : in std_logic);\nend;\n~~~~\n"
+    )
+    server.replies += [code, "It was only an example."]
+    w.send("write a counter")
+    until(lambda: "only an example" in log_text(w) and not w._busy)
+    assert "side panel" in server.received[-1] and "side panel" in log_text(w)
+    server.replies += [code.replace("clk", "clock"), code.replace("clk", "ck")]
+    w.send("write it again")
+    until(lambda: "keeps writing in a side panel" in log_text(w))
+    server.replies.append("Four.")  # the panel is still there, but it is old
+    until(lambda: not w._busy)
+    w.send("what is two plus two")
+    until(lambda: "Four." in log_text(w) and not w._busy)
+    assert "side panel" not in server.received[-1]
+
+
+def halves(text):
+    return text[: len(text) // 2] + "~~MORE~~" + text[len(text) // 2 :]
+
+
+def test_the_rest_of_a_cut_off_answer_is_fetched(make, server, project):
+    w = make("?more=same")
+    teach(w, server)
+    server.replies += [
+        "Here it is.\n" + halves(WRITE_LONG),
+        "One, two~~MORE~~, three~~MORE~~, four.",
+    ]
+    w.send("write it")
+    until(lambda: w.assistant.approval, 20)
+    w.assistant.allow.emit(w.assistant.approval)
+    until(lambda: "One, two, three, four." in log_text(w) and not w._busy, 20)
+    assert (project / "long.vhd").read_text() == LONG + "\n" and js(w, "window.pressed") == 3
+    assert not w.assistant._send_card
+
+
+def test_a_cut_off_answer_that_goes_on_in_a_new_reply(make, server, project):
+    w = make("?more=new")
+    teach(w, server)
+    server.replies += ["It counts up.~~MORE~~It never stops.", halves(WRITE_LONG), "Sorry."]
+    w.send("what does it do")
+    until(lambda: "It never stops." in log_text(w) and not w._busy)
+    assert "It counts up.\nIt never stops." in log_text(w)
+    w.send("write it")  # the halves of a call are never put together, as spaces may be lost
+    until(lambda: "Sorry." in log_text(w) and not w._busy)
+    assert "smaller parts" in server.received[-1] and not (project / "long.vhd").exists()
+
+
+@pytest.mark.parametrize("settings", [{"submit": "manual"}, {}])
+def test_the_user_presses_continue_where_the_harness_may_not(make, server, settings):
+    w = make("?more=same&label=Continue", **settings)  # a bare word could mean anything
+    teach(w, server)
+    server.replies += ["First part,~~MORE~~ second part."]
+
+    def ask(text):
+        w.send(text)
+        if settings:
+            until(lambda: w.assistant._send_card)
+            js(w, "document.querySelector('[type=submit]').click()")
+        until(lambda: "cut off" in w.assistant._send_card.findChildren(QLabel)[0].text()
+              if w.assistant._send_card else False)  # fmt: skip
+
+    ask("go")
+    spin(1)
+    assert js(w, "window.pressed ?? 0") == 0 and w.tabs.page() is w.browser.web
+    js(
+        w,
+        "[...document.querySelectorAll('button')].find((b) => b.innerText === 'Continue').click()",
+    )
+    until(lambda: "First part, second part." in log_text(w) and not w._busy)
+    assert not w.assistant._send_card
+    server.replies += ["Half an~~MORE~~ answer."]
+    ask("more")
+    w.assistant.stop_button.click()
+    until(lambda: "Stopped." in log_text(w) and not w._busy)
+    w.assistant.read_again.emit()  # as it is
+    until(lambda: "Half an" in log_text(w) and not w._busy)
+
+
+def test_other_buttons_that_say_continue_are_left_alone(make, server):
+    w = make("?more=same&label=Continue with Google")
+    teach(w, server)
+    server.replies += ["The whole answer.~~MORE~~ Never this."]
+    w.send("go")
+    until(lambda: "The whole answer." in log_text(w) and not w._busy)
+    assert js(w, "window.pressed ?? 0") == 0 and "Never this" not in log_text(w)
 
 
 def test_launch_message_and_icon(app):

@@ -43,8 +43,31 @@ status.setAttribute("role", "status"); if (pauses) document.body.append(status);
 // ?lines: like duck.ai. Each line of code is a block of its own, and a blank one holds a line
 // break. ?lines=empty: a blank one holds nothing. ?lines=br: it holds a <br>.
 // ?actions: buttons under a finished reply, one of them with a label.
+// ?editor: code is in an editor that draws only the lines in view, next to their numbers.
+// ?panel: code goes to a panel next to the chat, and the reply has a button that opens it.
+// ?more=same, ?more=new: an answer stops at "~~MORE~~", and a button gets the rest of it, in the
+// same reply or in a new one. ?label: what that button says.
 const lines = q.get("lines");
+function editor(text) {
+  const all = text.replace(/\n$/, "").split("\n"), ed = document.createElement("div"); ed.className = "cm-editor";
+  ed.innerHTML = '<div class="cm-scroller" style="display:flex;height:150px;overflow:auto;font:14px/20px monospace;white-space:pre"><div class="cm-gutter cm-lineNumbers"></div><div class="cm-content"></div></div>';
+  const view = ed.firstChild, [numbers, content] = view.children;
+  const block = (name, text, height) => { const d = document.createElement("div"); d.className = name; d.style.height = height + "px"; d.textContent = text; return d; };
+  const draw = () => {
+    const from = Math.floor(view.scrollTop / 20), some = all.slice(from, from + 9), after = (all.length - from - some.length) * 20;
+    const gaps = (parts) => [...(from ? [block("cm-gap", "", from * 20)] : []), ...parts, ...(after > 0 ? [block("cm-gap", "", after)] : [])];
+    content.replaceChildren(...gaps(some.map((t) => block("cm-line", t, 20))));
+    numbers.replaceChildren(...gaps(some.map((_, i) => block("cm-gutterElement", from + i + 1, 20))));
+  };
+  view.onscroll = () => requestAnimationFrame(draw); draw(); return ed;
+}
 function code(text) {
+  if (q.has("panel")) {
+    document.querySelector("aside")?.remove();
+    const side = document.createElement("aside"); side.append(q.has("editor") ? editor(text) : Object.assign(document.createElement("pre"), {textContent: text})); document.body.prepend(side);
+    return Object.assign(document.createElement("button"), {type: "button", textContent: "Open the code"});
+  }
+  if (q.has("editor")) return editor(text);
   const n = document.createElement("pre");
   if (lines === null) { n.textContent = text; return n; }
   const c = document.createElement("code"); n.append(c);
@@ -92,8 +115,8 @@ document.getElementById("f").onsubmit = async (ev) => {
     const el = turn("user"); render(el, text);
     const s = document.createElement("button"); s.type = "button"; s.innerHTML = "<span>Stop</span>"; s.id = "stop2"; send?.replaceWith(s);
   } else { turn("user").textContent = text; stop.disabled = false; }
-  const full = await (await fetch("/reply", {method: "POST", body: text})).text();
-  const el = turn("assistant");
+  const [full, ...others] = (await (await fetch("/reply", {method: "POST", body: text})).text()).split("~~MORE~~");
+  let el = turn("assistant");
   if (formatted) { el.textContent = "Processing..."; await new Promise((r) => setTimeout(r, 4000)); }
   if (pauses) {
     status.textContent = "Generating response"; render(el, full.slice(0, full.length / 2));
@@ -103,6 +126,16 @@ document.getElementById("f").onsubmit = async (ev) => {
   if (pauses) { render(el, full); if (!q.has("stuck")) status.textContent = "Response complete"; }
   if (q.has("draft")) { el.innerHTML = '<section><header><span>Draft</span><button type="button">Copy</button></header><textarea></textarea></section>'; el.querySelector("textarea").value = full; }
   if (q.has("actions")) el.insertAdjacentHTML("beforeend", '<div><button type="button">\u29c9</button><button type="button"><i></i><span>2nd Opinion</span></button></div>');
+  let all = full;
+  const offer = () => {
+    if (!others.length) return;
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: q.get("label") ?? "Continue generating"});
+    b.onclick = () => { window.pressed = (window.pressed ?? 0) + 1; b.remove(); setTimeout(() => {
+      const next = others.shift(); if (q.get("more") === "new") { el = turn("assistant"); all = ""; }
+      all += next; render(el, all); offer(); }, 1500); };
+    document.getElementById("f").before(b);
+  };
+  offer();
   stop.disabled = true; document.getElementById("stop2")?.replaceWith(send);
 };
 </script>

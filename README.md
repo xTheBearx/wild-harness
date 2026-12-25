@@ -117,6 +117,14 @@ still writing, such as a stop button or "Generating response".
 If the AI only says what it will do ("I'll check the file first") and stops there, it is asked once
 to go ahead. On sites where you press send yourself, that message waits in the box for you.
 
+**Cut-off answers:** when a site stops a long answer and shows a button such as "Continue
+generating", the harness presses it if "Press send for me" is on, and asks you to press it
+otherwise. It also asks you when the button only says "Continue", as that can mean other things.
+
+**Side panels:** some sites put code in a panel next to the chat (canvas, artifacts). A tool call in
+there is run like any other. If the panel holds only code, the AI is asked once to send it as a tool
+call. If it keeps using the panel, turn that feature off on the website.
+
 You can also use what the page offers for another answer, such as Duck.ai's **2nd Opinion**. If the
 new answer uses a tool, the harness carries on from it. To stay with that AI, press **Continue With
 This Answer** on the page before you press Ask; otherwise the result goes to the first AI.
@@ -245,7 +253,10 @@ The log is kept in memory only, and is gone when you close the program.
 - Long output from a command is shortened in the message. The AI can look up or search the rest
   without running the command again, for the last 10 long outputs.
 - Replies may pause while the window is minimised, because browsers stop drawing then.
-- Sites that draw only the visible part of long code blocks will not work well.
+- Some sites show code in an editor that draws only the lines in view (CodeMirror, Monaco, Ace).
+  The harness scrolls through it to read all of it. If a part cannot be read for certain, the call
+  is not run and the AI is asked to send it in smaller parts. Monaco shows tabs as spaces, so an
+  edit to a file with tabs can fail there.
 
 ## Development
 

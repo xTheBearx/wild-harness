@@ -15,13 +15,16 @@ from wild_harness.mcp_client import McpTools
 from wild_harness.protocol import (
     ATTACHED,
     GO_ON,
+    IN_PANEL,
     INSTRUCTIONS,
+    NOT_SHOWN,
     incomplete,
     is_sample,
     parse,
     parse_reply,
     promises,
     prose,
+    unread,
 )
 from wild_harness.sites import Site, SiteError, load_site, site_names
 from wild_harness.tools import Change, ProjectTools, ToolError, check_args, file_filter, fit, tidy
@@ -431,6 +434,9 @@ class FakeChat:
     async def wait_reply(self):
         from wild_harness.chat import Reply
 
+        if isinstance(self.replies[0], Reply):
+            return self.replies.pop(0)
+
         return Reply(self.replies.pop(0), [])
 
 
@@ -524,6 +530,33 @@ async def test_an_ai_that_only_promises_is_asked_once(project):
     chat = FakeChat(["", ""])
     with pytest.raises(ToolError, match="answers nothing"):
         await Agent(chat, NoMcp(), project, FakeUI()).turn("Fix it")
+
+
+def test_text_the_page_did_not_show_is_never_used():
+    whole = '@@tool write_file\n{"path": "a"}\n@@content\nx\n@@end'
+    text = whole.replace("x\n", "x\n@@cut 340\ny\n") + "\n" + whole
+    first, second = parse(text)
+    assert "could not be read" in first.error and not first.args
+    assert second.args == {"path": "a", "content": "x"} and not second.error
+    # With the end missing as well, waiting for more would not help.
+    assert not incomplete(text[: text.index("@@end")]) and unread(text) and not unread(whole)
+    assert prose("Look:\n@@cut 90").endswith("(The website does not show the rest of this text.)")
+    assert parse(whole.replace("x\n", "@@cut it\n"))[0].args["content"] == "@@cut it"
+
+
+async def test_an_answer_in_a_panel_or_partly_shown_is_asked_for_once(project):
+    from wild_harness.chat import Reply
+
+    for reply, message, problem in (
+        (Reply("Here it is.", [], panel="entity a is"), IN_PANEL, "Turn that feature off"),
+        (Reply("Here:\n@@cut 90", []), NOT_SHOWN, "Ask for smaller changes"),
+    ):
+        chat = FakeChat([reply, "It was an example."])
+        await Agent(chat, NoMcp(), project, FakeUI()).turn("Show me")
+        assert chat.sent == ["Show me", message]
+        chat = FakeChat([reply, reply])
+        with pytest.raises(ToolError, match=problem):
+            await Agent(chat, NoMcp(), project, FakeUI()).turn("Show me")
 
 
 def test_a_saved_place_gets_places_found_since():

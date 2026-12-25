@@ -47,7 +47,7 @@ class FakeUI:
     def activity(self, text, result, ok=True):
         self.log.append(f"{text} {'ok' if ok else 'failed'}")
 
-    def press_send(self, wanted):
+    def press_send(self, wanted, name=""):
         self.log.append(f"press_send={wanted}")
 
     @property

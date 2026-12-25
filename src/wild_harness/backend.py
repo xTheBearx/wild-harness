@@ -49,7 +49,7 @@ class Backend(QObject):
     hinted = Signal(str)  # what the harness is waiting for
     asked = Signal(object)  # an Approval
     answered = Signal()  # the open approval is settled
-    send_wanted = Signal(bool)  # the user must press send on the page, or no longer has to
+    send_wanted = Signal(bool, str)  # the user must press send, or this button, on the page or not
     working = Signal(bool)
     surveyed = Signal(object, object)  # a Driver, and what is known of its page: Chat.survey
     picking = Signal(str)  # the part being picked, or ""
@@ -232,8 +232,8 @@ class Backend(QObject):
         note("status", text)
         self.hinted.emit(text)
 
-    def press_send(self, wanted: bool) -> None:
-        self.send_wanted.emit(wanted)
+    def press_send(self, wanted: bool, name: str = "") -> None:
+        self.send_wanted.emit(wanted, name)
 
     def copy(self, text: str) -> None:
         self.copied.emit(text)

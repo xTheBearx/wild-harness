@@ -24,6 +24,16 @@ _START = re.compile(r"@@tool\s+([\w.:/-]+)\s*")
 _SECTION = re.compile(r"@@([a-z_]+)\s*")
 # Some models indent a call, or put its lines in bold.
 _LOOSE = re.compile(r"([ \t]*)[*`]*@@tool\s+([\w.:/-]+)[*`]*\s*")
+# Stands for text that the page did not show, see page.js.
+_CUT = re.compile(r"@@cut \d+")
+_NO_END = (
+    "The call has no @@end line, so it was not run. If your reply was cut off, send the call again "
+    "in smaller parts."
+)
+_UNREAD = (
+    "Part of this call could not be read from the website, so it was not run. Send it again in "
+    "smaller parts, with shorter lines."
+)
 _ESCAPE = re.compile(r'(?<!\\)\\(?![\\"/bfnrtu])')
 _QUOTES = str.maketrans("\u201c\u201d\u2018\u2019", "\"\"''")
 
@@ -42,11 +52,11 @@ def parse(text: str) -> list[Call]:
     sections: dict[str, list[str]] = {}
     current = head
     error = indent = ""
-    loose = False
+    loose = cut = False
 
     def finish(problem: str = "") -> None:
         args: dict = {}
-        problem = problem or error
+        problem = _UNREAD if cut else problem or error
         raw = "\n".join(head).strip()
         if raw and not problem:
             try:
@@ -75,11 +85,13 @@ def parse(text: str) -> list[Call]:
                 line = line.strip("*` \t")
         if start:
             if name is not None:
-                finish("The call has no @@end line, so it was not run.")
-            name, head, sections, error = start[1], [], {}, ""
+                finish(_NO_END)
+            name, head, sections, error, cut = start[1], [], {}, "", False
             current = head
         elif name is None:
             continue
+        elif _CUT.fullmatch(line):
+            cut = True
         elif line.rstrip() == "@@end":
             finish()
             name = None
@@ -90,7 +102,7 @@ def parse(text: str) -> list[Call]:
         else:
             current.append(line)
     if name is not None:
-        finish("The call has no @@end line, so it was not run.")
+        finish(_NO_END)
     return calls
 
 
@@ -104,9 +116,15 @@ def incomplete(text: str) -> bool:
     return any("no @@end" in c.error for c in parse(text))
 
 
+def unread(text: str) -> bool:
+    """Whether the page did not show all of this text."""
+    return any(_CUT.fullmatch(line) for line in text.split("\n"))
+
+
 def prose(text: str) -> str:
     """The reply without its tool calls, for display."""
     text = re.sub(r"(?ms)^[ \t*`]*@@tool\s.*?(^[ \t*`]*@@end[*`]*\s*?$|\Z)", "", text)
+    text = re.sub(r"(?m)^@@cut \d+$", "(The website does not show the rest of this text.)", text)
     # A copied reply still has the fences that were around its calls.
     return re.sub(r"(?m)^[ \t]*(~{3,}|`{3,}).*\n\s*^[ \t]*\1[ \t]*$", "", text).strip()
 
@@ -184,6 +202,7 @@ escaping. Prefer sections for code.
 - Always finish with @@end. You may write several calls in one reply; they run in order.
 - Saying what you will do does nothing. Write the call for it in that same reply: a reply \
 without a call ends your work.
+- Write calls in the reply itself, never in a canvas, artifact or other side panel.
 - After writing calls, stop. The next message brings their results. Never invent results.
 - Use the file names the user gives, exactly. Paths start inside the project folder.
 - Look at files before changing them, unless the user attached them. The user must \
@@ -203,6 +222,17 @@ GO_ON = (
     "Your last reply had no tool call, so nothing was done. Do the next step now: reply with the "
     "tool call itself, from @@tool to @@end, as described in my first message. If nothing is left "
     "to do, say so in a sentence."
+)
+IN_PANEL = (
+    "Your last reply put text in a side panel of the website, such as a canvas or an artifact. "
+    "Nothing there reaches the project. If it belongs in the project, send it now with a tool "
+    "call, from @@tool to @@end, in the reply itself and not in a panel. If not, say so in a "
+    "sentence."
+)
+NOT_SHOWN = (
+    "Part of your last reply could not be read from the website, so nothing was done with it. If "
+    "it was a tool call, send it again in smaller parts, with shorter lines. If not, say so in a "
+    "sentence."
 )
 ATTACHED = "Attached by the user, as it is in the project now. There is no need to read it again:"
 
