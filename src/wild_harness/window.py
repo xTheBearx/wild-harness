@@ -1,0 +1,496 @@
+"""The main window."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QSplitter,
+    QStackedLayout,
+    QTabBar,
+    QVBoxLayout,
+    QWidget,
+)  # fmt: skip
+
+from .assistant import AssistantPanel
+from .backend import Approval, Backend
+from .chat import LABELS
+from .dialogs import AddSite, Settings
+from .editor import EditorPane
+from .sites import Site, SiteError, home, load_site, site_names
+from .theme import Combo, Dot, button, label, panel, row
+from .webview import EmbeddedDriver, WebPane
+
+EDITOR, BROWSER = 0, 1
+STATES = {
+    "found": ("ok", "Found"),
+    "waiting": ("ok", "No reply yet"),
+    "hidden": ("accent", "Not on the page now"),
+    "missing": ("accent", "Not found"),
+}
+
+
+class BrowserPane(QWidget):
+    """The website, with the strip that shows which of its parts are known."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.web = WebPane()
+        self.address = QLineEdit()
+        self.address.returnPressed.connect(self._go)
+        self.web.urlChanged.connect(self._moved)
+        self.other = button("Open in Edge instead")
+        self.back = button("Back", self.web.back)
+        self.reload = button("Reload", self.web.reload)
+        self.detect = button("Detect again")
+        self.outlines = button("Outlines")
+        self.outlines.setCheckable(True)
+        self.outlines.setChecked(True)
+        self.parts = {}
+        strip = []
+        for part, name in LABELS.items():
+            light, state, pick = Dot(), label("Looking", dim=True), button("Pick")
+            pick.setCheckable(True)
+            self.parts[part] = (light, state, pick)
+            strip.append(row(light, label(name, strong=True), state, pick, spacing=7))
+        self.elsewhere = label(
+            "This website is open in a separate browser window.\n\n"
+            "Keep that window open. Everything else works the same from here.",
+            dim=True,
+        )
+        self.elsewhere.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.elsewhere.setAutoFillBackground(True)
+        self.stack = QStackedLayout()
+        self.stack.addWidget(self.web)
+        self.stack.addWidget(self.elsewhere)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(
+            panel("strip", row(self.back, self.reload, self.address, self.other,
+                               margins=(10, 8, 10, 8)))
+        )  # fmt: skip
+        layout.addWidget(
+            panel("strip", row(*strip, None, self.outlines, self.detect,
+                               margins=(12, 8, 12, 8), spacing=20))
+        )  # fmt: skip
+        layout.addLayout(self.stack, 1)
+
+    def _go(self) -> None:
+        self.web.load(QUrl.fromUserInput(self.address.text().strip()))
+
+    def _moved(self, url: QUrl) -> None:
+        self.address.setText(url.toDisplayString())
+        self.address.setCursorPosition(0)
+
+    def set_window_mode(self, separate: bool) -> None:
+        self.stack.setCurrentIndex(1 if separate else 0)
+        self.other.setText("Show it here" if separate else "Open in Edge instead")
+        for widget in (self.back, self.reload, self.address):
+            widget.setEnabled(not separate)
+
+    def show_report(self, report: dict) -> None:
+        for part, (light, state, _) in self.parts.items():
+            color, text = STATES[report[part]]
+            light.set(color)
+            state.setText(text)
+
+    def show_picking(self, picking: str) -> None:
+        for part, (_, _, pick) in self.parts.items():
+            pick.setChecked(part == picking)
+            pick.setText("Picking... Esc to cancel" if part == picking else "Pick")
+            pick.setEnabled(not picking or part == picking)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, project: Path | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle("Wild Harness")
+        self.saved = QSettings(str(home() / "window.ini"), QSettings.Format.IniFormat)
+        self.project: Path | None = None
+        self.site: Site | None = None
+        self.report: dict = {}
+        self._picking = ""
+        self._busy = False
+
+        self.backend = Backend()
+        self.editor = EditorPane()
+        self.browser = BrowserPane()
+        self.assistant = AssistantPanel()
+        self.driver = EmbeddedDriver(self.browser.web)
+        self._build()
+        self._connect()
+
+        if geometry := self.saved.value("geometry"):
+            self.restoreGeometry(geometry)
+        else:
+            self.resize(1360, 820)
+        if project is None and (last := self.recent()):
+            project = Path(last[0])
+        if project and project.is_dir():
+            self.open_project(project)
+        self._fill_projects()
+        self._fill_sites()
+        wanted = self.saved.value("site", "duck")
+        self.open_site(wanted if wanted in site_names() else "duck")
+        self.assistant.ask.setFocus()
+
+    # --- layout -----------------------------------------------------------------------
+
+    def _build(self) -> None:
+        self.projects = Combo()
+        self.projects.setMinimumWidth(230)
+        self.projects.setPlaceholderText("Choose a project folder")
+        self.browse = button("Browse...", self.browse_project)
+        self.sites = Combo()
+        self.sites.setMinimumWidth(170)
+        self.add = button("Add website...", self.add_site)
+        self.settings = button("Settings", self.open_settings)
+        bar = row(
+            label("Project", dim=True), self.projects, self.browse, label("  "),
+            label("Website", dim=True), self.sites, self.add, None, self.settings,
+            margins=(14, 9, 14, 9),
+        )  # fmt: skip
+
+        self.tabs = QTabBar(objectName="maintabs")
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        self.tabs.addTab("Code editor")
+        self.tabs.addTab("Browser")
+        # Both panes stay "visible", one covering the other. A browser that is really hidden
+        # stops drawing, and many chat sites then stop writing their reply.
+        self.panes = QStackedLayout()
+        self.panes.setStackingMode(QStackedLayout.StackingMode.StackAll)
+        self.editor.setObjectName("centre")
+        self.editor.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.panes.addWidget(self.editor)
+        self.panes.addWidget(self.browser)
+        left = QWidget(objectName="centre")
+        column = QVBoxLayout(left)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.tabs)
+        column.addLayout(self.panes, 1)
+        self.editor.raise_()  # the last one added starts on top
+
+        splitter = QSplitter()
+        splitter.setHandleWidth(1)
+        splitter.addWidget(left)
+        splitter.addWidget(self.assistant)
+        splitter.setStretchFactor(0, 1)
+        splitter.setCollapsible(0, False)
+        splitter.setSizes([1030, 330])
+
+        self.light = Dot()
+        self.status = label("Ready")
+        self.place = label()
+        root = QWidget(objectName="centre")
+        whole = QVBoxLayout(root)
+        whole.setContentsMargins(0, 0, 0, 0)
+        whole.setSpacing(0)
+        whole.addWidget(panel("bar", bar))
+        whole.addWidget(splitter, 1)
+        whole.addWidget(
+            panel("status", row(self.light, self.status, None, self.place, margins=(14, 5, 14, 5)))
+        )
+        self.setCentralWidget(root)
+
+    def _connect(self) -> None:
+        self.tabs.currentChanged.connect(self._tab)
+        self.projects.activated.connect(lambda i: self.switch_project(self.projects.itemData(i)))
+        self.sites.activated.connect(lambda i: self.open_site(self.sites.itemText(i)))
+        self.editor.changed.connect(self._show_place)
+
+        browser, backend, panel_ = self.browser, self.backend, self.assistant
+        browser.other.clicked.connect(self._switch_window)
+        browser.detect.clicked.connect(backend.detect_again)
+        browser.outlines.toggled.connect(backend.set_outlines)
+        for part, (_, _, pick) in browser.parts.items():
+            pick.clicked.connect(lambda _=False, part=part: self._pick(part))
+
+        panel_.send.connect(self.send)
+        panel_.stop.connect(backend.stop)
+        panel_.new_chat.connect(self._new_chat)
+        panel_.read_again.connect(backend.read_again)
+        panel_.allow.connect(self._allow)
+        panel_.always.connect(self._always)
+        panel_.decline.connect(self._decline)
+
+        backend.said.connect(panel_.add_said)
+        backend.did.connect(self._did)
+        backend.failed.connect(panel_.add_problem)
+        backend.hinted.connect(self._say)
+        backend.asked.connect(self._asked)
+        backend.answered.connect(self._answered)
+        backend.send_wanted.connect(self._press_send)
+        backend.working.connect(self._working)
+        backend.surveyed.connect(self._surveyed)
+        backend.picking.connect(self._picking_changed)
+        backend.site_changed.connect(self._site_found)
+        backend.servers.connect(panel_.servers.setText)
+
+        cancel = QShortcut(QKeySequence("Escape"), self)
+        cancel.activated.connect(lambda: self._picking and backend.cancel_pick())
+
+    def _tab(self, index: int) -> None:
+        self.panes.setCurrentIndex(index)
+        self._show_place()
+
+    def _say(self, text: str, color: str = "accent") -> None:
+        self.status.setText(text)
+        self.light.set(color)
+
+    def _show_place(self) -> None:
+        editor = self.editor.current()
+        if self.tabs.currentIndex() == BROWSER or not editor:
+            self.place.setText("")
+            return
+        cursor = editor.textCursor()
+        ending = "CRLF" if editor.newline == "\r\n" else "LF"
+        self.place.setText(
+            f"Ln {cursor.blockNumber() + 1}, Col {cursor.positionInBlock() + 1}     "
+            f"{editor.language.name}     {editor.encoding.upper()}     {ending}"
+        )
+
+    # --- project and website ----------------------------------------------------------
+
+    def recent(self) -> list[str]:
+        value = self.saved.value("projects") or []
+        value = [value] if isinstance(value, str) else value
+        return [p for p in value if Path(p).is_dir()]
+
+    def _fill_projects(self) -> None:
+        self.projects.clear()
+        for path in self.recent():
+            self.projects.addItem(path, Path(path))
+        self.projects.setCurrentIndex(
+            self.projects.findText(str(self.project)) if self.project else -1
+        )
+
+    def browse_project(self) -> None:
+        start = str(self.project or Path.home())
+        if folder := QFileDialog.getExistingDirectory(self, "Choose a project folder", start):
+            self.switch_project(Path(folder))
+
+    def switch_project(self, folder: Path) -> None:
+        folder = folder.resolve()
+        if folder != self.project and self.editor.settle_unsaved("The project is about to change."):
+            self.editor.close_all()
+            self.assistant.clear()
+            self.open_project(folder)
+            if self.site:
+                self.open_site(self.site.name)  # the old conversation is about the old project
+        self._fill_projects()
+
+    def open_project(self, folder: Path) -> None:
+        self.project = folder.resolve()
+        text = str(self.project)
+        self.saved.setValue("projects", [text, *(p for p in self.recent() if p != text)][:10])
+        self.editor.set_project(self.project)
+        self.backend.set_project(self.project)
+        self._fill_projects()
+        self._check()
+
+    def _fill_sites(self) -> None:
+        self.sites.clear()
+        self.sites.addItems(site_names())
+
+    def open_site(self, name: str) -> None:
+        try:
+            self.site = load_site(name)
+        except SiteError as e:
+            self.assistant.add_problem(str(e), False)
+            return
+        self.saved.setValue("site", name)
+        self.sites.setCurrentText(name)
+        self.report = {}
+        self.browser.set_window_mode(self.site.window)
+        if self.site.window:
+            self.browser.web.close_site()
+            self.backend.set_site(self.site, None)
+        else:
+            self.browser.web.open_site(name, self.site.url)
+            self.backend.set_site(self.site, self.driver)
+        self._check()
+
+    def add_site(self) -> None:
+        dialog = AddSite(self)
+        if dialog.exec():
+            self._fill_sites()
+            self.open_site(dialog.site.name)
+            self.tabs.setCurrentIndex(BROWSER)
+
+    def open_settings(self) -> None:
+        if not self.site:
+            return
+        dialog = Settings(self, self.site)
+        if dialog.exec():
+            self.open_site(dialog.site.name)
+            if dialog.mcp_changed:
+                self.backend.reload_servers()
+
+    def _switch_window(self) -> None:
+        if self.site:
+            self.site.window = not self.site.window
+            self.site.save()
+            self.open_site(self.site.name)
+
+    def _site_found(self, site: Site) -> None:
+        if self.site and site.name == self.site.name:
+            self.site = site
+            site.save()
+
+    def _surveyed(self, report: dict) -> None:
+        if report.get("closed"):
+            self.report = {}
+        elif not report.get("loading"):
+            self.report = report
+            self.browser.show_report(report)
+        self._check()
+
+    def _check(self) -> None:
+        """Say what is still needed before a request can be sent."""
+        problem, r = "", self.report
+        if not self.project:
+            problem = "Choose a project folder first."
+        elif not r:
+            problem = "Waiting for the website."
+        elif not r["on_site"]:
+            problem = (
+                f"The browser is on {r['host'] or 'an empty page'}. If you are signing in, carry "
+                "on there. If this is the chat page, press Pick for the message box."
+            )
+        elif r["input"] != "found":
+            problem = (
+                "The message box was not found. Sign in on the Browser tab if needed, or press "
+                "Pick there and click the box."
+            )
+        elif r["reply"] == "missing":
+            problem = (
+                "Send one short message on the website yourself, so that its replies can be "
+                "found. If they are not, press Pick for the reply text."
+            )
+        self.assistant.set_problem(problem)
+        if not self._busy and not self._picking:
+            self._say("Setup needed" if problem else "Ready", "accent" if problem else "ok")
+
+    # --- picking ----------------------------------------------------------------------
+
+    def _pick(self, part: str) -> None:
+        if self._picking:
+            self.backend.cancel_pick()
+        else:
+            self.backend.pick(part)
+
+    def _picking_changed(self, part: str) -> None:
+        self._picking = part
+        self.browser.show_picking(part)
+        if part:
+            what = {"input": "message box", "send": "send button", "reply": "latest reply"}[part]
+            self._say(f"Click the {what} on the page. The click is caught, so nothing is sent")
+        else:
+            self._check()
+
+    # --- the AI's turn ----------------------------------------------------------------
+
+    def send(self, text: str) -> None:
+        if not self.editor.settle_unsaved("The AI works on the files as they are on disk."):
+            return
+        self.assistant.ask.clear()
+        self.assistant.add_you(text)
+        self.backend.send(text)
+
+    def _new_chat(self) -> None:
+        self.assistant.clear()
+        self.backend.new_chat()
+
+    def _working(self, busy: bool) -> None:
+        self._busy = busy
+        self.assistant.set_busy(busy)
+        for widget in (self.projects, self.browse, self.sites, self.add, self.settings,
+                       self.browser.other):  # fmt: skip
+            widget.setEnabled(not busy)
+        self.editor.reload_unchanged()
+        if busy:
+            self._say("Waiting for the AI")
+        else:
+            self._check()
+
+    def _did(self, text: str, result: str, ok: bool) -> None:
+        self.assistant.add_did(text, result, ok)
+        self.editor.reload_unchanged()
+
+    def _asked(self, approval: Approval) -> None:
+        summary = ""
+        if approval.change:
+            view = self.editor.show_diff(*approval.change)
+            summary = f"{view.added} added, {view.removed} removed. Shown in the editor."
+            self.tabs.setCurrentIndex(EDITOR)
+        self.assistant.show_approval(approval, summary)
+        self._say("Waiting for your approval")
+
+    def _answered(self) -> None:
+        self.editor.close_diff()
+        self.assistant.close_approval()
+        self._say("Waiting for the AI")
+
+    def _may_replace(self, approval: Approval) -> bool:
+        """Check that allowing a change would not lose unsaved work in the editor."""
+        editor = self.editor.editor_for(approval.change[0]) if approval.change else None
+        if not editor or not editor.dirty:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Wild Harness")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"You have unsaved changes in {editor.path.name}.")
+        box.setInformativeText("Allowing this change discards them.")
+        discard = box.addButton("Discard mine and allow", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is not discard:
+            return False
+        editor.document().setModified(False)
+        return True
+
+    def _allow(self, approval: Approval) -> None:
+        if self._may_replace(approval):
+            self.backend.answer(approval.id, None)
+
+    def _always(self, approval: Approval) -> None:
+        if self._may_replace(approval):
+            self.backend.always_allow(approval)
+
+    def _decline(self, approval: Approval, reason: str) -> None:
+        text = f"The user declined this and said: {reason}" if reason else "The user declined this."
+        self.backend.answer(approval.id, text)
+
+    def _press_send(self, wanted: bool) -> None:
+        self.assistant.show_press_send(wanted)
+        if wanted:
+            self.tabs.setCurrentIndex(BROWSER)
+            self._say("Waiting for you to press send on the page")
+        else:
+            self._say("Waiting for the AI")
+
+    # --- window -----------------------------------------------------------------------
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.editor.reload_unchanged()
+
+    def closeEvent(self, event) -> None:
+        if not self.editor.settle_unsaved("Wild Harness is about to close."):
+            event.ignore()
+            return
+        self.saved.setValue("geometry", self.saveGeometry())
+        self.saved.sync()
+        self.backend.close()
+        self.browser.web.dispose()
+        event.accept()

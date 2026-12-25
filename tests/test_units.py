@@ -69,26 +69,36 @@ def project(tmp_path):
 
 
 async def test_edit_shows_diff_and_keeps_crlf(project):
-    ui = FakeUI(["y"])
+    ui = FakeUI([None])
     await ProjectTools(project, ui).edit_file("a.py", "x = 1", "x = 3")
     assert (project / "a.py").read_bytes() == b"x = 3\r\ny = 2\r\n"
-    assert "-x = 1" in ui.output and "+x = 3" in ui.output
+    assert "x = 1" in ui.output and "x = 3" in ui.output
 
 
 async def test_declined_edit_changes_nothing_and_passes_on_the_reason(project):
-    tools = ProjectTools(project, FakeUI(["use z instead"]))
+    tools = ProjectTools(project, FakeUI(["The user said: use z instead"]))
     with pytest.raises(ToolError, match="use z instead"):
         await tools.write_file("a.py", "gone")
     assert (project / "a.py").read_bytes().startswith(b"x = 1")
 
 
 async def test_session_approval_covers_edits_but_never_commands(project):
-    tools = ProjectTools(project, FakeUI(["a", "a"]))
+    tools = ProjectTools(project, FakeUI(["always", "no"]))
     await tools.write_file("new/b.txt", "1")
     await tools.write_file("new/b.txt", "2")
     assert (project / "new/b.txt").read_text() == "2\n"
     with pytest.raises(ToolError):
         await tools.run_command("echo hi")
+
+
+async def test_file_changed_while_deciding_is_not_overwritten(project):
+    class SlowUI(FakeUI):
+        async def approve(self, *args, **kwargs):
+            (project / "a.py").write_text("mine")
+
+    with pytest.raises(ToolError, match="meantime"):
+        await ProjectTools(project, SlowUI()).write_file("a.py", "theirs")
+    assert (project / "a.py").read_text() == "mine"
 
 
 async def test_paths_outside_project_and_git_are_refused(project, tmp_path):
@@ -107,7 +117,7 @@ async def test_paths_outside_project_and_git_are_refused(project, tmp_path):
 
 
 async def test_secret_files_need_approval_and_are_not_searched(project):
-    tools = ProjectTools(project, FakeUI(["n", "y"]))
+    tools = ProjectTools(project, FakeUI(["no", None]))
     assert await tools.search_files("TOKEN") == "No matches."
     with pytest.raises(ToolError):
         await tools.read_file(".env")
@@ -115,7 +125,7 @@ async def test_secret_files_need_approval_and_are_not_searched(project):
 
 
 async def test_command_output_and_timeout_kills_children(project):
-    tools = ProjectTools(project, FakeUI(["y", "y"]))
+    tools = ProjectTools(project, FakeUI([None, None]))
     assert "Exit code 3\nhi" in await tools.run_command("echo hi; exit 3")
     with pytest.raises(ToolError, match="still running"):
         await tools.run_command("(sleep 2; touch late) & wait", timeout=1)
@@ -141,7 +151,7 @@ async def test_mcp_calls_and_a_broken_server(tmp_path, monkeypatch):
         "demo": {"command": sys.executable, "args": ["${DEMO}"]},
     }
     config.write_text(json.dumps({"mcpServers": servers}))
-    ui = FakeUI(["y", "y", "n"])
+    ui = FakeUI([None, None, "The user declined this."])
     async with McpTools(config, tmp_path, ui) as mcp:
         assert set(mcp.tools) == {"mcp:demo:add", "mcp:demo:fail"}
         assert '"a"' in mcp.describe("mcp:demo:add")

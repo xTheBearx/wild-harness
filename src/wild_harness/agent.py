@@ -8,13 +8,25 @@ from pathlib import Path
 from .mcp_client import McpTools
 from .protocol import INSTRUCTIONS, Call, parse_reply, prose
 from .tools import ProjectTools, Tool, ToolError, check_args
-from .ui import UI
 
 MAX_STEPS = 25
 
 
+def describe(call: Call) -> str:
+    """One line saying what a call did, for the activity list."""
+    a = {k: " ".join(str(v).split())[:80] for k, v in call.args.items()}
+    return {
+        "list_files": f"List {a.get('path', 'project files')}",
+        "read_file": f"Read {a.get('path')}",
+        "search_files": f'Search for "{a.get("text")}"',
+        "edit_file": f"Change {a.get('path')}",
+        "write_file": f"Write {a.get('path')}",
+        "run_command": f"Run {a.get('command')}",
+    }.get(call.name, f"Use {call.name[:80]}")
+
+
 class Agent:
-    def __init__(self, chat, mcp: McpTools, project: Path, ui: UI) -> None:
+    def __init__(self, chat, mcp: McpTools, project: Path, ui) -> None:
         self.chat = chat  # anything with send(text), wait_reply() and new_chat()
         self.mcp = mcp
         self.ui = ui
@@ -89,7 +101,7 @@ class Agent:
             reply = await self.chat.wait_reply()
             calls = parse_reply(reply.text, reply.blocks)
             if shown := prose(reply.text):
-                self.ui.say(f"\n{shown}")
+                self.ui.say(shown)
             if not calls:
                 return
             step += 1
@@ -122,14 +134,16 @@ class Agent:
             if call.error:
                 raise ToolError(call.error)
             if call.name in self.mcp.tools:
-                return await self.mcp.call(call.name, call.args)
+                result = await self.mcp.call(call.name, call.args)
+                self.ui.activity(describe(call), result)
+                return result
             tool = self.tools.get(call.name)
             if not tool:
                 raise ToolError(f"No tool named {call.name}. Tools: {', '.join(self.tools)}")
             check_args(tool, call.args)
-            brief = " ".join(f"{k}={str(v)[:60]!r}" for k, v in call.args.items())
-            self.ui.note(f"> {call.name} {brief}")
-            return await tool.run(**call.args)
+            result = await tool.run(**call.args)
+            self.ui.activity(describe(call), result)
+            return result
         except (ToolError, OSError) as e:
-            self.ui.note(f"  {call.name}: {str(e)[:300]}")
+            self.ui.activity(describe(call), str(e), ok=False)
             return f"Error: {e}"

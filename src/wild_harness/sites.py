@@ -23,8 +23,8 @@ def home() -> Path:
 class Site:
     name: str
     url: str
-    input: str  # CSS selector of the message box
-    reply: str  # CSS selector matching every AI reply, and nothing else
+    input: str = ""  # CSS selector of the message box; empty until found
+    reply: str = ""  # CSS selector matching every AI reply, and nothing else
     send: str = ""  # send button; empty means press Enter
     busy: str = ""  # visible and enabled only while a reply is being written
     blocked: str = ""  # visible when the site wants a human (CAPTCHA, limit reached)
@@ -35,28 +35,25 @@ class Site:
     min_delay: float = 2.0  # seconds between automatic messages
     stable_seconds: float = 3.0  # a reply is finished after this long unchanged
     reply_timeout: float = 180.0  # give up after this long with no progress
+    window: bool = False  # open in a separate Edge/Chrome window, not inside the app
     browser: str = "auto"  # auto, edge, chrome, or a path to a Chromium-based browser
     browser_args: list[str] = field(default_factory=list)
     auth_servers: str = ""  # hosts allowed Windows sign-in (Kerberos/NTLM), e.g. "*.corp.example"
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", self.name):
-            raise SiteError(f"Bad site name {self.name!r}: use lowercase letters, digits, - and _")
+            raise SiteError("Names use lowercase letters, digits, - and _ only")
         parts = urlsplit(self.url)
         local = parts.hostname in ("localhost", "127.0.0.1")
         if not parts.hostname or not (
             parts.scheme == "https" or (local and parts.scheme == "http")
         ):
-            raise SiteError(f"{self.name}: url must be a full https:// address")
+            raise SiteError("The address must start with https://")
         if self.submit not in ("manual", "auto"):
             raise SiteError(f'{self.name}: submit must be "manual" or "auto"')
         if self.max_chars < 6000:
             raise SiteError(f"{self.name}: max_chars must be at least 6000 to fit the instructions")
         self.hosts = self.hosts or [parts.hostname]
-
-    @property
-    def profile(self) -> Path:
-        return home() / "profiles" / self.name
 
     def save(self) -> Path:
         path = home() / "sites" / f"{self.name}.toml"

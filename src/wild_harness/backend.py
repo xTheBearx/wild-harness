@@ -1,0 +1,291 @@
+"""The background thread: runs the AI's turn, MCP servers and the browser logic.
+
+The window calls the public methods; answers come back as Qt signals.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import itertools
+import threading
+from collections.abc import Coroutine
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+
+from .agent import Agent
+from .chat import Chat
+from .driver import BrowserError, Driver, PageBusy, WindowDriver
+from .mcp_client import McpTools
+from .sites import Site, home
+from .tools import ToolError
+
+
+@dataclass
+class Approval:
+    id: int
+    title: str
+    detail: str
+    can_always: bool
+    change: tuple[Path, str, str] | None  # file, text before, text after
+
+
+class Backend(QObject):
+    said = Signal(str)  # text from the AI
+    did = Signal(str, str, bool)  # what a tool did, its result, whether it worked
+    failed = Signal(str, bool)  # a problem, and whether reading the reply again may help
+    hinted = Signal(str)  # what the harness is waiting for
+    asked = Signal(object)  # an Approval
+    answered = Signal()  # the open approval is settled
+    send_wanted = Signal(bool)  # the user must press send on the page, or no longer has to
+    working = Signal(bool)
+    surveyed = Signal(object)  # which parts of the page are known, see Chat.survey
+    picking = Signal(str)  # the part being picked, or ""
+    site_changed = Signal(object)  # a Site with newly found parts
+    servers = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.chat: Chat | None = None
+        self.agent: Agent | None = None
+        self.mcp: McpTools | None = None
+        self.show_outlines = True
+        self._ids = itertools.count(1)
+        self._always: set[str] = set()
+        self._pending: tuple[int, asyncio.Future] | None = None
+        self._turn: asyncio.Task | None = None
+        self._pick: asyncio.Task | None = None
+        self._watch: asyncio.Task | None = None
+        self._mcp_task: asyncio.Task | None = None
+        self._mcp_stop = asyncio.Event()
+        self._lock = asyncio.Lock()
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run, name="harness", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def _submit(self, work: Coroutine) -> None:
+        asyncio.run_coroutine_threadsafe(self._report(work), self.loop)
+
+    async def _report(self, work: Coroutine) -> None:
+        try:
+            await work
+        except (BrowserError, ToolError) as e:
+            self.failed.emit(str(e), False)
+        except PageBusy:
+            self.failed.emit("The page is still loading. Try again in a moment.", False)
+        except Exception as e:  # nothing may fail silently in a background thread
+            self.failed.emit(f"Unexpected problem: {type(e).__name__}: {e}", False)
+
+    # --- called from the window -------------------------------------------------------
+
+    def set_project(self, project: Path) -> None:
+        self._submit(self._set_project(project))
+
+    def reload_servers(self) -> None:
+        if self.agent:
+            self._submit(self._set_project(self.agent.project))
+
+    def set_site(self, site: Site | None, driver: Driver | None) -> None:
+        """Use a site. driver is the built-in browser, or None for a separate window."""
+        self._submit(self._set_site(copy.deepcopy(site), driver))
+
+    def send(self, text: str) -> None:
+        self._submit(self._start(lambda: self.agent.turn(text)))
+
+    def read_again(self) -> None:
+        async def resume() -> None:
+            self.chat.accept_current()
+            await self.agent.resume()
+
+        self._submit(self._start(resume))
+
+    def new_chat(self) -> None:
+        self._submit(self._start(lambda: self.agent.new_chat()))
+
+    def stop(self) -> None:
+        self.loop.call_soon_threadsafe(lambda: self._turn and self._turn.cancel())
+
+    def answer(self, approval_id: int, refusal: str | None) -> None:
+        self.loop.call_soon_threadsafe(self._settle, approval_id, refusal)
+
+    def always_allow(self, approval: Approval) -> None:
+        def work() -> None:
+            if self._pending and self._pending[0] == approval.id:
+                self._always.add(self._pending_key)
+                self._settle(approval.id, None)
+
+        self.loop.call_soon_threadsafe(work)
+
+    def pick(self, part: str) -> None:
+        self._submit(self._start_pick(part))
+
+    def cancel_pick(self) -> None:
+        self.loop.call_soon_threadsafe(lambda: self._pick and self._pick.cancel())
+
+    def detect_again(self) -> None:
+        self._submit(self._survey(redo=True))
+
+    def set_outlines(self, on: bool) -> None:
+        self.show_outlines = on
+
+    def close(self) -> None:
+        future = asyncio.run_coroutine_threadsafe(self._close(), self.loop)
+        try:
+            future.result(20)
+        except Exception:  # closing must always succeed; there is nobody left to tell
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(5)
+
+    # --- called by the agent and chat, in the background thread -----------------------
+
+    def say(self, text: str) -> None:
+        self.said.emit(text)
+
+    def activity(self, text: str, result: str, ok: bool = True) -> None:
+        self.did.emit(text, result, ok)
+
+    def error(self, text: str) -> None:
+        self.failed.emit(text, False)
+
+    def hint(self, text: str) -> None:
+        self.hinted.emit(text)
+
+    def press_send(self, wanted: bool) -> None:
+        self.send_wanted.emit(wanted)
+
+    async def approve(
+        self, title: str, detail: str = "", always_key: str = "", change: tuple | None = None
+    ) -> str | None:
+        """Ask the user. Returns None if allowed, else the message for the AI."""
+        if always_key and always_key in self._always:
+            return None
+        approval = Approval(next(self._ids), title, detail, bool(always_key), change)
+        future = self.loop.create_future()
+        self._pending, self._pending_key = (approval.id, future), always_key
+        self.asked.emit(approval)
+        try:
+            return await future
+        finally:
+            self._pending = None
+            self.answered.emit()
+
+    def _settle(self, approval_id: int, refusal: str | None) -> None:
+        # The id makes sure a late click never answers a newer question.
+        if self._pending and self._pending[0] == approval_id and not self._pending[1].done():
+            self._pending[1].set_result(refusal)
+
+    # --- work in the background thread ------------------------------------------------
+
+    async def _set_project(self, project: Path) -> None:
+        async with self._lock:
+            await self._stop_servers()
+            ready = self.loop.create_future()
+            self._mcp_stop = asyncio.Event()
+            self._mcp_task = asyncio.create_task(self._serve(project, self._mcp_stop, ready))
+            self.servers.emit("MCP: connecting")
+            self.mcp = await ready
+            count = self.mcp.connected
+            self.servers.emit(f"MCP: {count} server{'' if count == 1 else 's'}")
+            self._always.clear()
+            self.agent = Agent(self.chat, self.mcp, project, self)
+
+    async def _serve(self, project: Path, stop: asyncio.Event, ready: asyncio.Future) -> None:
+        # MCP connections must be opened and closed by the same task.
+        async with McpTools(home() / "mcp.json", project, self) as mcp:
+            ready.set_result(mcp)
+            await stop.wait()
+
+    async def _stop_servers(self) -> None:
+        if self._mcp_task:
+            self._mcp_stop.set()
+            await asyncio.wait({self._mcp_task}, timeout=10)
+            self._mcp_task = self.mcp = None
+
+    async def _set_site(self, site: Site | None, driver: Driver | None) -> None:
+        async with self._lock:
+            await self._cancel(self._watch)
+            old, self.chat = self.chat, None
+            if old and old.driver is not driver:
+                await old.driver.close()
+            if site is None:
+                return
+            if driver is None:
+                driver = WindowDriver(site)
+                await driver.start()
+            self.chat = Chat(site, driver, self)
+            if self.agent:
+                self.agent.chat = self.chat
+                self.agent.introduced = False
+            self._watch = asyncio.create_task(self._watching(self.chat))
+
+    async def _watching(self, chat: Chat) -> None:
+        """Keep the "found" lights and outlines up to date."""
+        while True:
+            try:
+                await self._survey(chat=chat)
+            except PageBusy:
+                pass
+            except BrowserError as e:
+                self.failed.emit(str(e), False)
+                self.surveyed.emit({"closed": True})
+                return
+            await asyncio.sleep(1)
+
+    async def _survey(self, redo: bool = False, chat: Chat | None = None) -> None:
+        chat = chat or self.chat
+        if not chat or self._pick:
+            return
+        report = await chat.survey(redo)
+        if report["changed"]:
+            self.site_changed.emit(copy.deepcopy(chat.site))
+        await chat.outline(self.show_outlines)
+        self.surveyed.emit(report)
+
+    async def _start(self, work) -> None:
+        if self._turn or not self.agent or not self.chat:
+            return
+        self._turn = asyncio.current_task()
+        self.agent.chat = self.chat
+        self.working.emit(True)
+        try:
+            await work()
+        except asyncio.CancelledError:
+            self.failed.emit("Stopped.", True)
+        except BrowserError as e:
+            self.failed.emit(str(e), True)
+        finally:
+            self._turn = None
+            self.working.emit(False)
+
+    async def _start_pick(self, part: str) -> None:
+        if self._pick or not self.chat:
+            return
+        self._pick = asyncio.current_task()
+        self.picking.emit(part)
+        try:
+            await self.chat.driver.show()
+            if await self.chat.pick(part):
+                self.site_changed.emit(copy.deepcopy(self.chat.site))
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._pick = None
+            self.picking.emit("")
+
+    async def _cancel(self, task: asyncio.Task | None) -> None:
+        if task and not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+
+    async def _close(self) -> None:
+        for task in (self._turn, self._pick):
+            await self._cancel(task)
+        await self._set_site(None, None)
+        await self._stop_servers()

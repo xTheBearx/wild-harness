@@ -1,0 +1,233 @@
+"""The Assistant panel: the conversation, approvals and the request box."""
+
+from __future__ import annotations
+
+import html
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QTextOption
+from PySide6.QtWidgets import (
+    QFrame,
+    QPlainTextEdit,
+    QScrollArea,
+    QSizePolicy,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)  # fmt: skip
+
+from .backend import Approval
+from .theme import Dot, button, code_font, label, panel, row
+from .ui import clean
+
+
+class TextBlock(QTextEdit):
+    """Selectable plain text that wraps anywhere and is as tall as its content."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(objectName="block")
+        self.setReadOnly(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.document().setDocumentMargin(0)
+        self.setPlainText(clean(text))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.setFixedHeight(int(self.document().size().height()) + 2)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()  # let the conversation scroll
+
+
+class AskBox(QPlainTextEdit):
+    submitted = Signal()
+
+    def keyPressEvent(self, event) -> None:
+        enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        if enter and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.submitted.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+class AssistantPanel(QFrame):
+    send = Signal(str)
+    stop = Signal()
+    new_chat = Signal()
+    read_again = Signal()
+    allow = Signal(object)
+    always = Signal(object)
+    decline = Signal(object, str)
+
+    def __init__(self) -> None:
+        super().__init__(objectName="assistant")
+        self.approval: Approval | None = None
+        self._card: QWidget | None = None
+        self._send_card: QWidget | None = None
+        self._busy = False
+        self._problem = ""
+
+        self.log = QVBoxLayout()
+        self.log.setContentsMargins(0, 0, 6, 0)
+        self.log.setSpacing(11)
+        self.log.addStretch(1)
+        inner = QWidget(objectName="log")
+        inner.setLayout(self.log)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setWidget(inner)
+
+        self.reset = button("New chat", self.new_chat.emit)
+        self.notice = label(dim=True)
+        self.notice.setWordWrap(True)
+        self.ask = AskBox(objectName="ask")
+        self.ask.setFixedHeight(76)
+        self.ask.submitted.connect(self._submit)
+        self.servers = label("MCP: 0 servers", dim=True)
+        self.stop_button = button("Stop", self.stop.emit)
+        self.send_button = button("Send", self._submit, primary=True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(11)
+        layout.addLayout(row(label("Assistant", strong=True), None, self.reset))
+        layout.addWidget(self.scroll, 1)
+        layout.addWidget(self.notice)
+        layout.addWidget(self.ask)
+        layout.addLayout(row(self.servers, None, self.stop_button, self.send_button))
+        self.setMinimumWidth(270)
+        self._refresh()
+
+    def sizeHint(self) -> QSize:
+        return QSize(330, 600)
+
+    # --- conversation -----------------------------------------------------------------
+
+    def _add(self, widget: QWidget) -> QWidget:
+        self.log.insertWidget(self.log.count() - 1, widget)
+        bar = self.scroll.verticalScrollBar()
+        QTimer.singleShot(30, lambda: bar.setValue(bar.maximum()))
+        return widget
+
+    def _boxed(self, name: str, *items) -> QWidget:
+        layout = QVBoxLayout()
+        layout.setContentsMargins(12, 10, 12, 11)
+        layout.setSpacing(8)
+        for item in items:
+            layout.addWidget(item) if isinstance(item, QWidget) else layout.addLayout(item)
+        return panel(name, layout)
+
+    def add_you(self, text: str) -> None:
+        self._add(self._boxed("you", TextBlock(text)))
+
+    def add_said(self, text: str) -> None:
+        self._add(TextBlock(text))
+
+    def add_did(self, text: str, result: str, ok: bool) -> None:
+        line = QWidget()
+        words = TextBlock(clean(text) if ok else f"{clean(text)}: {clean(result)[:300]}")
+        line.setLayout(row(Dot("ok" if ok else "bad"), words))
+        line.setToolTip(f"<pre>{html.escape(clean(result)[:1500])}</pre>")
+        self._add(line)
+
+    def add_problem(self, text: str, can_read: bool) -> None:
+        line = QWidget()
+        layout = QVBoxLayout(line)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(row(Dot("bad"), TextBlock(text)))
+        if can_read:
+            layout.addLayout(row(button("Read latest reply", self.read_again.emit), None))
+        self._add(line)
+
+    def clear(self) -> None:
+        while self.log.count() > 1:
+            if widget := self.log.takeAt(0).widget():
+                widget.deleteLater()
+        self._card = self._send_card = None
+
+    # --- approvals --------------------------------------------------------------------
+
+    def show_approval(self, approval: Approval, summary: str) -> None:
+        self.close_approval()
+        self.approval = approval
+        title = TextBlock(approval.title)
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        items: list = [title]
+        if summary:
+            items.append(label(summary, dim=True))
+            items[-1].setWordWrap(True)
+        if approval.detail:
+            detail = QPlainTextEdit(clean(approval.detail), objectName="detail")
+            detail.setReadOnly(True)
+            detail.setFont(code_font())
+            lines = min(12, approval.detail.count("\n") + 2)
+            detail.setFixedHeight(lines * detail.fontMetrics().height() + 14)
+            items.append(detail)
+        self.allow_button = button("Allow", lambda: self.allow.emit(approval), primary=True)
+        refuse = button("Decline", lambda: self.decline.emit(approval, ""))
+        items.append(row(self.allow_button, refuse, None))
+        if approval.can_always:
+            what = "all edits" if approval.change else "this tool"
+            items.append(button(f"Allow {what} this session", lambda: self.always.emit(approval)))
+        self._card = self._add(self._boxed("card", *items))
+        self._refresh()
+
+    def close_approval(self) -> None:
+        self.approval = None
+        if self._card:
+            self._card.deleteLater()
+            self._card = None
+        self._refresh()
+
+    def show_press_send(self, wanted: bool) -> None:
+        if self._send_card:
+            self._send_card.deleteLater()
+            self._send_card = None
+        if wanted:
+            text = label("Press the website's send button to continue.", dim=True)
+            text.setWordWrap(True)
+            title = label("Message ready in the browser", strong=True)
+            self._send_card = self._add(self._boxed("card", title, text))
+
+    # --- request box ------------------------------------------------------------------
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._refresh()
+
+    def set_problem(self, text: str) -> None:
+        """Say what must be set up before a request can be sent; empty when all is ready."""
+        if text != self._problem:
+            self._problem = text
+            self._refresh()
+
+    def _refresh(self) -> None:
+        answering = self.approval is not None
+        self.notice.setText(self._problem if not self._busy else "")
+        self.notice.setVisible(bool(self._problem) and not self._busy)
+        self.send_button.setEnabled(answering or not (self._busy or self._problem))
+        self.stop_button.setEnabled(self._busy)
+        self.reset.setEnabled(not self._busy)
+        self.ask.setPlaceholderText(
+            "Or type what to do instead, and press Send"
+            if answering
+            else "Describe what you want done in this project"
+        )
+
+    def _submit(self) -> None:
+        text = self.ask.toPlainText().strip()
+        if not text or not self.send_button.isEnabled():
+            return
+        if self.approval:
+            self.ask.clear()
+            self.add_you(text)
+            self.decline.emit(self.approval, text)
+        else:
+            self.send.emit(text)

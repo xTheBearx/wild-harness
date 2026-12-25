@@ -1,24 +1,30 @@
 # wild-harness
 
-A terminal AI assistant that works through chat *websites*. Many sites give you an AI chat
-but no way to let it work on your files. wild-harness opens the site in your own browser,
-passes messages back and forth, and gives the AI tools: read, search and edit files, run
-commands, and call MCP servers.
+A code editor for FPGA projects with an AI assistant that works through chat *websites*. Many
+sites give you an AI chat but no way to let it work on your files. wild-harness shows the site
+in its own window, passes messages back and forth, and gives the AI tools: read, search and
+edit project files, run commands, and call MCP servers.
+
+- **Code editor** tab: project files, highlighting for VHDL, Verilog, SystemVerilog, Tcl,
+  ModelSim `.do`, constraints (XDC, SDC, QSF, UCF and others), Python, C, C++, JSON, XML, YAML,
+  INI, Makefiles and memory files. Proposed changes appear here as red and green lines.
+- **Browser** tab: the chat website, with its message box, send button and reply text outlined.
+- **Assistant** panel: what you ask, what the AI does, and what needs your approval.
 
 ## Before you use a site
 
 - **Check its terms.** Some sites forbid automated use, and breaking the terms can get your
   access suspended. Duck.ai's terms (checked 25 December 2026) prohibit "automated querying",
-  so for that site the harness fills in the message box and **you press Ask**. Whether that is
-  enough to satisfy the terms is for you to judge. For a work site, check your employer's policy.
+  so there the harness fills in the message box and **you press Ask**. Whether that is enough to
+  satisfy the terms is for you to judge. For a work site, check your employer's policy.
 - **What the AI reads goes to the website.** It can read the project folder without asking.
   Files that often hold secrets (`.env`, keys, credentials) need your approval first.
 - wild-harness does not get around CAPTCHAs, rate limits or bot checks. It stops and hands
   over to you.
 
-## Install
+## Install and start
 
-Needs Python 3.11 or later, and Microsoft Edge or Google Chrome.
+Needs Python 3.11 or later.
 
 ```
 git clone https://github.com/xTheBearx/wild-harness
@@ -27,80 +33,61 @@ python -m venv .venv
 .venv\Scripts\activate          (Windows)
 source .venv/bin/activate       (macOS, Linux)
 pip install -e .
+wild-harness
 ```
 
-## Use
+Choose a project folder and a website at the top, then describe what you want in the Assistant
+panel. Enter sends; Shift+Enter starts a new line.
 
-```
-cd my-project
-wild-harness chat duck
-```
+## Approvals
 
-Type a request. Replies appear in the terminal, and every edit, command and MCP call is shown
-for approval first. Answer `y`, `n`, `a` (allow edits, or that one MCP tool, for this session),
-or type what the AI should do instead. Commands always ask.
+The AI may read, list and search project files freely. Every edit, command and MCP call waits
+for **Allow** or **Decline**. To steer it instead, type what it should do and press Send.
+"Allow all edits this session" and "Allow this tool this session" last until you change project
+or close the program. Commands always ask.
 
-`/new` starts a new conversation, `/read` picks up the latest reply on the page, `/exit` quits.
-Ctrl+C stops the current turn.
+File tools cannot leave the project folder or change `.git`. Commands and MCP servers you
+approve can do anything you can, so read them first.
+
+## Adding a website
+
+Press **Add website...** and give its address (`https://`, or `http://localhost` for a chat page
+on your own computer). Sign in on the Browser tab if needed. The strip above the page shows
+which parts were found:
+
+1. The message box and send button are usually found at once.
+2. Send one short message by hand, so the reply text can be found too.
+3. If a part is missing or wrong, press **Pick** and click it on the page. For the reply text you
+   click the latest reply, then your own latest message, so the two can be told apart.
+
+By default you press the site's send button yourself. **Settings** can turn on "Press send for me"
+for sites that allow it. If replies are cut off because the AI pauses to think, raise "Reply is
+done after", or set the "Still-writing selector" to something the page shows only while writing.
 
 ## Signing in
 
-Each site has its own browser profile in `~/.wild-harness/profiles`, separate from your
-everyday browser. When a site wants a sign-in, do it in the browser window; the harness waits
-for the message box to appear. It never sees or stores passwords, PINs or codes.
+wild-harness never sees or stores passwords, PINs or codes. Each website has its own browser
+profile, separate from your everyday browser.
 
-| Method | How it works |
-| --- | --- |
-| Password and code | Type them in the window as usual. |
-| Security key, passkey, Windows Hello | The normal browser or Windows prompt appears. |
-| Smart card, client certificate | The browser shows its certificate chooser and PIN prompt. |
-| Windows account (Microsoft Entra) | Use Edge, which can pass on your Windows work account. |
-| Windows account (Kerberos/NTLM) | Set `auth_servers`, for example `"*.corp.example"`. |
+| Method | Browser tab | Open in Edge instead |
+| --- | --- | --- |
+| Password and code | Yes | Yes |
+| Smart card, client certificate | Asks which certificate to use | Yes |
+| USB security key | Asks for PIN and touch | Yes |
+| Windows Hello | Uncertain | Yes |
+| Windows account (Kerberos/NTLM) | Set "Windows sign-in hosts" in Settings, then restart | Same |
+| Windows account (Microsoft Entra) | Not automatic | Yes |
 
-If a sign-in page objects to the harness being attached, run `wild-harness login SITE`. It opens
-the same profile with nothing attached. Close the window when done, then start `chat`. This
-only helps on sites that remember you after the browser closes.
+**Open in Edge instead** uses a separate Edge (or Chrome) window for that site; everything else
+works the same. While that window is open, other programs on your computer could connect to it.
+None of these sign-in methods has been tried on a real site yet.
 
-**Treat `~/.wild-harness/profiles` like a password**: it holds your signed-in sessions. While a
-chat is open, other programs running on your computer could connect to that browser window.
-
-## Adding a site
-
-```
-wild-harness add work https://ai.corp.example/ --auth-servers "*.corp.example"
-```
-
-This opens the site and asks you to click its message box, send button and replies.
-
-### Adding a site by hand
-
-Or write `~/.wild-harness/sites/NAME.toml`. The first three settings are required:
-
-```toml
-url = "https://ai.corp.example/"
-input = "textarea#prompt"            # message box
-reply = "div.assistant-message"      # every AI reply, and nothing else
-send = "button[aria-label='Send']"   # leave out to press Enter
-submit = "manual"                    # "auto" lets the harness press send
-busy = "button.stop"                 # shown only while a reply is being written
-blocked = ".captcha"                 # shown when the site needs you
-hosts = ["ai.corp.example"]          # messages are only typed on these hosts
-frame = ""                           # host of the chat's iframe, if it uses one
-max_chars = 12000                    # longest message the site accepts
-min_delay = 2.0                      # seconds between automatic messages
-stable_seconds = 3.0                 # a reply is finished after this long unchanged
-reply_timeout = 180.0
-browser = "auto"                     # auto, edge, chrome or a path
-auth_servers = ""
-```
-
-Set `busy` if replies are cut off because the AI pauses while thinking. A file named
-`duck.toml` can hold just the settings you want to change for the built-in site.
+**Treat the folder `.wild-harness` in your home folder like a password**: it holds your
+signed-in sessions.
 
 ## MCP servers
 
-List them in `~/.wild-harness/mcp.json`, in the format other MCP clients use. `${NAME}` is
-replaced by an environment variable.
+Enter them under **Settings > MCP servers**, in the format other MCP clients use:
 
 ```json
 {
@@ -114,16 +101,20 @@ replaced by an environment variable.
 }
 ```
 
-Local servers write their messages to `~/.wild-harness/logs`. Servers that need a browser
-(OAuth) sign-in are not supported yet.
+`${NAME}` is replaced by an environment variable. Messages from local servers are written to
+`.wild-harness/logs`. Servers that need a browser (OAuth) sign-in are not supported yet.
+
+## Editor keys
+
+Ctrl+S save, Ctrl+Shift+S save all, Ctrl+F find, F3 and Shift+F3 next and previous, Ctrl+/
+comment, Tab and Shift+Tab indent the selection, Ctrl+W close. Right-click the file list for a
+new file or folder. Line endings and encoding are kept as they were.
 
 ## Limits
 
 - Small chat models sometimes get the tool format wrong. The harness reports the mistake so
   the AI can retry. Choose the strongest model the site offers.
-- File tools cannot leave the project folder or change `.git`. Commands and MCP servers you
-  approve can do anything you can, so read them first.
-- When a site changes its page, run `add` again or adjust its selectors.
+- Replies may pause while the window is minimised, because browsers stop drawing then.
 - Sites that draw only the visible part of long code blocks will not work well.
 
 ## Development
@@ -133,5 +124,5 @@ pip install -e ".[dev]"
 ruff check . && pytest
 ```
 
-The browser tests run against a fake chat site included in `tests/`. Set
-`WILD_HARNESS_BROWSER` to the path of Edge, Chrome or Chromium to run them.
+The window tests use a fake chat site included in `tests/` and need no display. Set
+`WILD_HARNESS_BROWSER` to the path of Edge, Chrome or Chromium to include the separate window.

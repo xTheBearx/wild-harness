@@ -15,7 +15,6 @@ from mcp.client.streamable_http import streamable_http_client
 
 from .sites import home
 from .tools import ToolError
-from .ui import UI
 
 CONNECT_TIMEOUT = 60
 CALL_TIMEOUT = 300
@@ -33,11 +32,12 @@ def _expand(value: str) -> str:
 
 
 class McpTools:
-    def __init__(self, config: Path, project: Path, ui: UI) -> None:
+    def __init__(self, config: Path, project: Path, ui) -> None:
         self.config = config
         self.project = project
         self.ui = ui
         self.tools: dict[str, tuple[Client, object]] = {}
+        self.connected = 0
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> McpTools:
@@ -95,7 +95,7 @@ class McpTools:
                         break
             self.tools |= found
             self._stack.push_async_exit(stack.pop_all())
-        self.ui.note(f"MCP server {name}: {len(found)} tools")
+        self.connected += 1
 
     def describe(self, name: str) -> str:
         if name not in self.tools:

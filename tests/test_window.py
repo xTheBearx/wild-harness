@@ -1,0 +1,380 @@
+"""End-to-end tests: the real window, its real browser and a fake chat site."""
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from wild_harness import window as window_module
+from wild_harness.chat import LABELS
+from wild_harness.dialogs import AddSite, Settings
+from wild_harness.editor import EditorPane, FileEditor
+from wild_harness.sites import Site, load_site
+from wild_harness.theme import apply
+from wild_harness.window import BROWSER, EDITOR, MainWindow
+
+EDIT = """Changing it.
+~~~~
+@@tool read_file
+{"path": "a.vhd"}
+@@end
+@@tool edit_file
+{"path": "a.vhd"}
+@@old
+  q <= d;
+@@new
+  q <= "<b>" & d;
+@@end
+~~~~
+"""
+
+
+def spin(seconds=0.05):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
+
+
+def until(check, seconds=15):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if result := check():
+            return result
+        spin()
+    raise AssertionError(f"timed out waiting for {check}")
+
+
+@pytest.fixture(scope="session")
+def app():
+    app = QApplication.instance() or QApplication([])
+    apply(app)
+    return app
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.vhd").write_bytes(b"begin\r\n  q <= d;\r\nend;\r\n")
+    return root
+
+
+@pytest.fixture
+def make(app, server, project):
+    windows = []
+
+    def build(path="", **settings):
+        settings = {"submit": "auto", "min_delay": 0, "stable_seconds": 0.6, "busy": "#stop",
+                    "reply_timeout": 8} | settings  # fmt: skip
+        Site(name="fake", url=server.url + path, **settings).save()
+        w = MainWindow(project)
+        w.show()
+        w.open_site("fake")
+        windows.append(w)
+        return w
+
+    yield build
+    for w in windows:
+        for editor in w.editor.editors():
+            editor.document().setModified(False)
+        w.close()
+        w.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    spin(0.1)
+
+
+def js(w, code):
+    out = []
+    # Qt returns numbers and text from a page, but not lists.
+    w.browser.web.site_page.runJavaScript(
+        f"JSON.stringify(eval({json.dumps(code)}))", 0, out.append
+    )
+    value = until(lambda: out)[0]
+    return json.loads(value) if value else None
+
+
+def log_text(w):
+    from wild_harness.assistant import TextBlock
+
+    return "\n".join(b.toPlainText() for b in w.assistant.findChildren(TextBlock))
+
+
+def teach(w, server):
+    """Send one message by hand, as a user does on a new site, so the reply is found."""
+    until(lambda: w.report.get("input") == "found")
+    server.replies.append("Hello by hand.")
+    js(w, "box.value = 'hi'; document.querySelector('[type=submit]').click()")
+    until(lambda: w.assistant.send_button.isEnabled())
+    server.received.clear()
+
+
+def test_only_the_chosen_tab_is_on_top(make):
+    w = make()
+    spin(0.3)
+    middle = w.editor.mapTo(w, w.editor.rect().center())
+    for index, pane in ((EDITOR, w.editor), (BROWSER, w.browser), (EDITOR, w.editor)):
+        w.tabs.setCurrentIndex(index)
+        assert pane.isAncestorOf(w.childAt(middle)) or w.childAt(middle) is pane
+
+
+def test_detects_parts_and_completes_a_turn(make, server, project):
+    w = make()
+    until(lambda: w.report.get("input") == "found")
+    assert "Send one short message" in w.assistant.notice.text()
+    assert not w.assistant.send_button.isEnabled()
+    teach(w, server)
+    site = load_site("fake")
+    assert site.input == 'textarea[name="msg"]' and site.reply == '[data-role="assistant"]'
+    assert site.send == 'button[aria-label="Send message"]'
+
+    server.replies += [EDIT, "All done."]
+    w.editor.open(project / "a.vhd")
+    w.tabs.setCurrentIndex(EDITOR)  # replies must keep arriving behind the editor
+    w.assistant.ask.setPlainText("Wrap q")
+    w.assistant.send_button.click()
+    until(lambda: w.assistant.approval)
+    assert "Wrap q" in server.received[0] and "@@tool" in server.received[0]
+    diff = w.editor.diff
+    assert (diff.added, diff.removed) == (1, 1) and diff.names == ["1", "-", "+ 2", "3"]
+    assert (project / "a.vhd").read_bytes().count(b"<b>") == 0
+
+    w.assistant.allow_button.click()
+    until(lambda: "All done." in log_text(w))
+    assert (project / "a.vhd").read_bytes() == b'begin\r\n  q <= "<b>" & d;\r\nend;\r\n'
+    assert "<b>" in w.editor.current().toPlainText() and w.editor.diff is None
+    assert "a.vhd saved" in server.received[1] and "@@tool" not in log_text(w)
+
+
+def test_decline_with_a_reason_and_command_approval(make, server, project):
+    w = make()
+    teach(w, server)
+    server.replies += ["~~~~\n@@tool run_command\n@@command\necho hi > out.txt\n@@end\n~~~~", "Ok."]
+    w.send("Run it")
+    until(lambda: w.assistant.approval)
+    assert w.assistant.approval.detail == "echo hi > out.txt" and w.editor.diff is None
+    w.assistant.ask.setPlainText("use make instead")
+    QTest.keyClick(w.assistant.ask, Qt.Key.Key_Return)
+    until(lambda: "Ok." in log_text(w))
+    assert "use make instead" in server.received[1] and not (project / "out.txt").exists()
+
+
+def test_manual_send_and_stop(make, server):
+    w = make(submit="manual")
+    teach(w, server)
+    server.replies += ["Fine.", "late", "Next one."]
+    w.send("hello")
+    until(lambda: w.assistant._send_card)
+    spin(1)
+    assert server.received == [] and w.tabs.currentIndex() == BROWSER
+    js(w, "document.querySelector('[type=submit]').click()")
+    until(lambda: "Fine." in log_text(w))
+    assert w.assistant._send_card is None
+
+    server.delay = 2
+    w.send("slow")
+    until(lambda: w.assistant._send_card)
+    js(w, "document.querySelector('[type=submit]').click()")
+    spin(0.8)
+    w.assistant.stop_button.click()
+    until(lambda: "Stopped." in log_text(w))
+    server.delay = 0
+    w.send("again")  # must wait for "late" and not mistake it for the answer
+    until(lambda: w.assistant._send_card)
+    js(w, "document.querySelector('[type=submit]').click()")
+    until(lambda: "Next one." in log_text(w))
+    assert "late" not in log_text(w)
+
+
+def test_pick_by_clicking(make, server):
+    w = make("?plain")
+    until(lambda: w.report.get("input") == "found")
+    server.replies += ["one", "two\n~~~~\ncode\n~~~~\nlast"]
+    for _ in range(2):
+        js(w, "box.value = 'hi'; document.querySelector('[type=submit]').click()")
+        spin(0.8)
+    assert w.report["reply"] == "missing"
+    w.tabs.setCurrentIndex(BROWSER)
+
+    def click(selector):
+        x, y = js(w, f"(r => [r.x + 8, r.y + 6])([...document.querySelectorAll('{selector}')]"
+                     ".at(-1).getBoundingClientRect())")  # fmt: skip
+        target = w.browser.web.focusProxy()
+        QTest.mouseMove(target, QPoint(int(x), int(y)))
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=QPoint(int(x), int(y)))
+
+    w.browser.parts["reply"][2].click()
+    until(lambda: w._picking == "reply")
+    spin(0.5)
+    click(".from-it pre")
+    until(lambda: "your own" in w.status.text())
+    spin(0.5)
+    click(".from-me .body")
+    until(lambda: not w._picking)
+    assert load_site("fake").reply == "div.from-it"
+
+    w.browser.parts["send"][2].click()
+    until(lambda: w._picking == "send")
+    spin(0.5)
+    before = len(server.received)
+    click("[type=submit]")
+    until(lambda: not w._picking)
+    assert len(server.received) == before  # the click was caught
+
+    w.browser.parts["input"][2].click()
+    until(lambda: w._picking == "input")
+    w.browser.parts["input"][2].click()  # pressing Pick again cancels
+    until(lambda: not w._picking)
+
+
+def test_rich_text_box_and_iframe(make, server):
+    w = make("?rich", input="#box", reply='[data-role="assistant"]')
+    until(lambda: w.report.get("input") == "found")
+    server.replies += ["Rich reply."]
+    w.send("line one\n\n  line two")
+    until(lambda: "Rich reply." in log_text(w))
+    assert "  line two" in server.received[0]
+
+    w.assistant.clear()
+    Site(name="framed", url=server.url + "framed", submit="auto", min_delay=0, stable_seconds=0.6,
+         reply='[data-role="assistant"]').save()  # fmt: skip
+    w.open_site("framed")
+    until(lambda: w.report.get("input") == "found" and w.site.name == "framed")
+    assert load_site("framed").frame == "localhost"
+
+
+def test_never_types_on_sign_in_pages_or_other_hosts(make, server):
+    w = make("login")
+    spin(2.5)
+    assert w.report["input"] == "missing" and load_site("fake").input == ""
+    w.browser.address.setText(server.url.replace("127.0.0.1", "localhost"))
+    w.browser.address.returnPressed.emit()
+    until(lambda: not w.report.get("on_site"))
+    assert "localhost" in w.assistant.notice.text() and not w.assistant.send_button.isEnabled()
+
+
+def test_limits_and_missing_replies_are_reported(make, server):
+    w = make(blocked="#limit", reply_timeout=1)
+    teach(w, server)
+    js(w, "box.addEventListener('input', () => box.value = box.value.slice(0, 5))")
+    w.send("longer than five")
+    until(lambda: "whole message" in log_text(w))
+    w.open_site("fake")
+    until(lambda: w.report.get("input") == "found" and w.assistant.send_button.isEnabled())
+    js(w, "f.onsubmit = () => { log.innerHTML = '<p id=limit>Limit reached</p>'; return false }")
+    w.send("hey")
+    until(lambda: "usage limit" in log_text(w))
+
+
+@pytest.mark.skipif(
+    not Path(os.environ.get("WILD_HARNESS_BROWSER") or "/opt/pw-browsers/chromium").is_file(),
+    reason="set WILD_HARNESS_BROWSER to Edge, Chrome or Chromium",
+)
+def test_separate_browser_window(make, server):
+    path = os.environ.get("WILD_HARNESS_BROWSER") or "/opt/pw-browsers/chromium"
+    w = make(window=True, browser=path, browser_args=["--headless=new", "--no-sandbox"],
+             reply='[data-role="assistant"]')  # fmt: skip
+    until(lambda: w.report.get("input") == "found", 30)
+    server.replies += ["From the other window."]
+    w.send("hello")
+    until(lambda: "From the other window." in log_text(w))
+    process = w.backend.chat.driver._process
+    process.terminate()
+    until(lambda: "closed" in log_text(w))
+
+
+# --- editor -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "data", [b"a\r\nb\r\n", b"a\nb", b"caf\xe9\n", "é\u00a0x\t\n".encode(), b""]
+)
+def test_saving_keeps_bytes(app, tmp_path, data):
+    path = tmp_path / "x.vhd"
+    path.write_bytes(data)
+    editor = FileEditor(path)
+    editor.save()
+    assert path.read_bytes() == data
+
+
+def test_typing_indents_and_comments(app, tmp_path):
+    path = tmp_path / "x.vhd"
+    path.write_text("  a <= b;\nc;\n")
+    editor = FileEditor(path)
+    editor.moveCursor(editor.textCursor().MoveOperation.EndOfLine)
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    QTest.keyClicks(editor, "x")
+    assert editor.toPlainText().split("\n")[1] == "  x"
+    editor.selectAll()
+    editor.toggle_comment()
+    assert editor.toPlainText() == "  -- a <= b;\n  -- x\n-- c;\n"
+    editor.selectAll()
+    editor.toggle_comment()
+    assert editor.toPlainText() == "  a <= b;\n  x\nc;\n"
+
+
+def test_tabs_unsaved_marks_and_find(app, project):
+    pane = EditorPane()
+    pane.set_project(project)
+    pane.open(project / "a.vhd")
+    pane.open(project / "a.vhd")
+    editor = pane.current()
+    assert pane.tabs.count() == 1
+    editor.insertPlainText("x")
+    assert pane.tabs.tabText(0) == "a.vhd *"
+    (project / "a.vhd").write_bytes(b"changed outside")
+    pane.reload_unchanged()
+    assert editor.toPlainText().startswith("xbegin")  # unsaved work is kept
+    editor.document().setModified(False)
+    pane.reload_unchanged()
+    assert editor.toPlainText() == "changed outside"
+    pane.find_box.setText("OUT")
+    pane.find()
+    assert editor.textCursor().selectedText() == "out"
+
+
+def test_unsaved_file_blocks_allow_until_confirmed(make, server, project, monkeypatch):
+    w = make()
+    teach(w, server)
+    server.replies += [EDIT, "Done."]
+    w.editor.open(project / "a.vhd")
+    w.send("go")
+    until(lambda: w.assistant.approval)
+    w.editor.editors()[0].insertPlainText("mine ")
+
+    class Cancelled(window_module.QMessageBox):
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(window_module, "QMessageBox", Cancelled)
+    w.assistant.allow_button.click()
+    spin(0.5)
+    assert w.assistant.approval and b"<b>" not in (project / "a.vhd").read_bytes()
+
+
+# --- dialogs ----------------------------------------------------------------------------
+
+
+def test_add_site_and_settings(app, harness_home):
+    dialog = AddSite(None)
+    dialog.name.setText("Work Portal")
+    dialog.url.setText("http://ai.example")
+    dialog._try()
+    assert "https" in dialog.problem.text()
+    dialog.url.setText("ai.example/chat")
+    dialog._try()
+    assert load_site("work-portal").url == "https://ai.example/chat"
+
+    settings = Settings(None, load_site("work-portal"))
+    settings.auto.setChecked(True)
+    settings.mcp.setPlainText("{bad")
+    settings._try()
+    assert "line 1" in settings.problem.text()
+    settings.mcp.setPlainText('{"mcpServers": {}}')
+    settings._try()
+    assert load_site("work-portal").submit == "auto" and settings.mcp_file.exists()
+    assert set(LABELS) <= set(settings.fields)

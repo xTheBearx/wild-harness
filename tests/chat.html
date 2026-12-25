@@ -1,20 +1,28 @@
 <!doctype html><meta charset="utf-8"><title>Fake chat</title>
 <div id="log"></div>
-<form id="f"><textarea name="msg" rows="3"></textarea><button type="submit" aria-label="Send">Go</button></form>
+<form id="f"><button type="button" aria-label="Attach file">+</button><span id="slot"></span><button type="submit" aria-label="Send message">Go</button></form>
 <button id="stop" aria-label="Stop" disabled>Stop</button>
 <script>
 // Streams replies from /reply a few characters at a time, rendering ~~~~ fences as <pre>.
+// ?rich uses a contenteditable box; ?plain hides which messages are the AI's from detection.
+const q = new URLSearchParams(location.search), slot = document.getElementById("slot");
+const box = document.createElement(q.has("rich") ? "div" : "textarea");
+if (q.has("rich")) { box.contentEditable = "true"; box.style = "border:1px solid;min-height:40px;white-space:pre-wrap"; }
+else { box.name = "msg"; box.placeholder = "Ask anything"; }
+box.id = "box"; slot.append(box);
 const log = document.getElementById("log"), stop = document.getElementById("stop");
-function turn(who) { const d = document.createElement("div"); d.className = "turn"; d.dataset.role = who;
+function turn(who) { const d = document.createElement("div"); d.className = "turn " + (who === "user" ? "from-me" : "from-it");
+  if (!q.has("plain")) d.dataset.role = who;
   const b = document.createElement("div"); b.className = "body"; d.append(b); log.append(d); return b; }
 function render(el, text) { el.replaceChildren(...text.split(/^~~~~$\n?/m).map((t, i) => {
   const n = document.createElement(i % 2 ? "pre" : "p"); n.textContent = t; return n; })); }
 document.getElementById("f").onsubmit = async (ev) => {
-  ev.preventDefault(); const box = document.querySelector("textarea"), text = box.value; box.value = "";
+  ev.preventDefault(); const text = "value" in box ? box.value : box.innerText;
+  if ("value" in box) box.value = ""; else box.textContent = "";
   turn("user").textContent = text; stop.disabled = false;
   const full = await (await fetch("/reply", {method: "POST", body: text})).text();
   const el = turn("assistant");
-  for (let i = 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(r => setTimeout(r, 10)); }
+  for (let i = 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(requestAnimationFrame); }
   stop.disabled = true;
 };
 </script>

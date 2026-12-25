@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import difflib
 import fnmatch
 import os
 import signal
@@ -12,8 +11,6 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-
-from .ui import UI
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"}
 SECRET_NAMES = [
@@ -62,7 +59,7 @@ def check_args(tool: Tool, args: dict) -> None:
 
 
 class ProjectTools:
-    def __init__(self, root: Path, ui: UI) -> None:
+    def __init__(self, root: Path, ui) -> None:
         self.root = root.resolve()
         self.ui = ui
 
@@ -164,16 +161,15 @@ class ProjectTools:
             raise ToolError("Files inside .git cannot be changed.")
         if before == after:
             return f"{name} already has that content."
-        diff = "\n".join(
-            difflib.unified_diff(
-                (before or "").splitlines(), after.splitlines(), f"a/{name}", f"b/{name}",
-                lineterm="",
-            )
-        )  # fmt: skip
         verb = "Create" if before is None else "Change"
-        refusal = await self.ui.approve(f"{verb} {name}?", diff, "edit")
+        refusal = await self.ui.approve(
+            f"{verb} {name}?", always_key="edit", change=(full, before or "", after)
+        )
         if refusal:
             raise ToolError(refusal)
+        # The user may have edited the file while deciding; never overwrite that.
+        if (self._load(full, rel) if full.exists() else None) != before:
+            raise ToolError(f"{name} changed in the meantime. Read it again.")
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_bytes(after.encode("utf-8"))
         return f"{name} saved."
@@ -223,6 +219,7 @@ async def run_shell(command: str, cwd: Path, timeout: float) -> str:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=os.name != "nt",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
@@ -236,7 +233,11 @@ async def run_shell(command: str, cwd: Path, timeout: float) -> str:
 
 async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
