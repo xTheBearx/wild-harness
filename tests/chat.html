@@ -10,6 +10,16 @@ const box = document.createElement(q.has("rich") ? "div" : "textarea");
 if (q.has("rich")) { box.contentEditable = "true"; box.style = "border:1px solid;min-height:40px;white-space:pre-wrap"; }
 else { box.name = "msg"; box.placeholder = "Ask anything"; }
 box.id = "box"; slot.append(box);
+// ?late: an unlabelled send button that exists only while there is text, as on many sites.
+if (q.has("late")) {
+  document.querySelector("[type=submit]").remove();
+  box.addEventListener("input", () => {
+    document.querySelector(".round")?.remove();
+    if (!box.value) return;
+    const b = document.createElement("button"); b.type = "button"; b.className = "round"; b.textContent = "\u2191";
+    b.onclick = () => { document.getElementById("f").requestSubmit(); b.remove(); }; slot.after(b);
+  });
+}
 const log = document.getElementById("log"), stop = document.getElementById("stop");
 function turn(who) { const d = document.createElement("div"); d.className = "turn " + (who === "user" ? "from-me" : "from-it");
   if (!q.has("plain")) d.dataset.role = who;

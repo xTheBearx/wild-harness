@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QPointF, QRect, Qt
 from PySide6.QtGui import (
     QColor,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QToolButton,
     QWidget,
 )
 
@@ -72,6 +75,7 @@ QTabBar::tab { background: %(bg)s; color: %(dim)s; padding: 7px 12px;
   border-right: 1px solid %(line)s; }
 QTabBar::tab:selected { background: %(editor)s; color: %(text)s; }
 QTabBar QToolButton { background: %(raised)s; border: 1px solid %(line)s; }
+#tabrow { background: %(panel)s; }
 #close { background: transparent; border: 0; color: %(dim)s; font-size: 15px; padding: 0 4px; }
 #close:hover { color: %(text)s; background: %(raised)s; border-radius: 3px; }
 QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid %(dim)s; border-radius: 3px; }
@@ -119,6 +123,10 @@ def apply(app: QApplication) -> None:
     app.setStyleSheet(STYLE)
 
 
+def app_icon() -> QIcon:
+    return QIcon(str(Path(__file__).with_name("icon.svg")))
+
+
 def code_font() -> QFont:
     font = QFont()
     have = set(QFontDatabase.families())
@@ -147,6 +155,12 @@ def button(text: str, on_click=None, *, primary: bool = False) -> QPushButton:
     out.setAutoDefault(False)
     if on_click:
         out.clicked.connect(lambda *_: on_click())
+    return out
+
+
+def close_button(on_click, tip: str = "Close") -> QToolButton:
+    out = QToolButton(objectName="close", text="\u00d7", toolTip=tip)
+    out.clicked.connect(lambda *_: on_click())
     return out
 
 

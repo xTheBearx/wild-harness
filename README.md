@@ -49,15 +49,22 @@ or close the program. Commands always ask.
 File tools cannot leave the project folder or change `.git`. Commands and MCP servers you
 approve can do anything you can, so read them first.
 
+## Chats and tabs
+
+**New chat** (or **+**) opens the website in a new browser tab, and × closes one. Each tab has its
+own conversation in the Assistant panel. Tabs cannot be changed while the AI is working. In a
+separate Edge window, New chat opens a new tab in that window.
+
 ## Adding a website
 
 Press **Add website...** and give its address (`https://`, or `http://localhost` for a chat page
 on your own computer). Sign in on the Browser tab if needed. The strip above the page shows
 which parts were found:
 
-1. The message box and send button are usually found at once.
-2. Send one short message by hand, so the reply text can be found too.
-3. If a part is missing or wrong, press **Pick** and click it on the page. For the reply text you
+1. The message box is usually found at once. That is enough to send a first request.
+2. Many sites show their send button only after something is typed; it is found then.
+3. The reply text is found when the AI answers the first message.
+4. If a part is missing or wrong, press **Pick** and click it on the page. For the reply text you
    click the latest reply, then your own latest message, so the two can be told apart.
 
 By default you press the site's send button yourself. **Settings** can turn on "Press send for me"

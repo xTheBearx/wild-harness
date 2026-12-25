@@ -30,14 +30,13 @@ from PySide6.QtWidgets import (
     QTabBar,
     QTabWidget,
     QTextEdit,
-    QToolButton,
     QTreeView,
     QVBoxLayout,
     QWidget,
 )  # fmt: skip
 
 from .highlight import Highlighter, language_for
-from .theme import C, badge, button, code_font, label, panel, row
+from .theme import C, badge, button, close_button, code_font, label, panel, row
 from .ui import clean
 
 MAX_SIZE = 10_000_000
@@ -423,8 +422,7 @@ class EditorPane(QWidget):
                 return
             index = self.tabs.addTab(editor, badge(path.suffix, editor.language.key), "")
             self.tabs.setTabToolTip(index, str(path).replace("<", "&lt;"))
-            close = QToolButton(objectName="close", text="\u00d7", toolTip="Close")
-            close.clicked.connect(lambda: self.close_tab(self.tabs.indexOf(editor)))
+            close = close_button(lambda: self.close_tab(self.tabs.indexOf(editor)))
             self.tabs.tabBar().setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
             editor.document().modificationChanged.connect(lambda *_: self._title(editor))
             editor.cursorPositionChanged.connect(self.changed.emit)

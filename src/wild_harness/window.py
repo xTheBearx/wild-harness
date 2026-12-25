@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
+from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedLayout,
     QTabBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )  # fmt: skip
@@ -24,8 +26,9 @@ from .chat import LABELS
 from .dialogs import AddSite, Settings
 from .editor import EditorPane
 from .sites import Site, SiteError, home, load_site, site_names
-from .theme import Combo, Dot, button, label, panel, row
-from .webview import EmbeddedDriver, WebPane
+from .theme import Combo, Dot, app_icon, button, close_button, label, panel, row
+from .ui import clean
+from .webview import Profiles, WebTab
 
 EDITOR, BROWSER = 0, 1
 STATES = {
@@ -34,20 +37,33 @@ STATES = {
     "hidden": ("accent", "Not on the page now"),
     "missing": ("accent", "Not found"),
 }
+# Normal on the way to the first reply: these parts show up one after the other.
+LATER = {
+    ("send", "missing"): ("dim", "Shows after typing"),
+    ("send", "hidden"): ("dim", "Shows after typing"),
+    ("reply", "missing"): ("dim", "After first message"),
+}
 
 
 class BrowserPane(QWidget):
-    """The website, with the strip that shows which of its parts are known."""
+    """The website's tabs, with the strip that shows which of its parts are known."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.web = WebPane()
+        self.profiles = Profiles()
+        self.bar = QTabBar()
+        self.bar.setDrawBase(False)
+        self.bar.setExpanding(False)
+        self.bar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.plus = QToolButton(objectName="close", text="+", toolTip="New chat in a new tab")
+        self.tab_row = QWidget(objectName="tabrow")
+        self.tab_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # the editor is behind it
+        self.tab_row.setLayout(row(self.bar, self.plus, None, spacing=6))
         self.address = QLineEdit()
         self.address.returnPressed.connect(self._go)
-        self.web.urlChanged.connect(self._moved)
         self.other = button("Open in Edge instead")
-        self.back = button("Back", self.web.back)
-        self.reload = button("Reload", self.web.reload)
+        self.back = button("Back", lambda: self.web and self.web.back())
+        self.reload = button("Reload", lambda: self.web and self.web.reload())
         self.detect = button("Detect again")
         self.outlines = button("Outlines")
         self.outlines.setCheckable(True)
@@ -65,13 +81,15 @@ class BrowserPane(QWidget):
             dim=True,
         )
         self.elsewhere.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.elsewhere.setAutoFillBackground(True)
+        views = QWidget()
+        self.views = QStackedLayout(views)
         self.stack = QStackedLayout()
-        self.stack.addWidget(self.web)
+        self.stack.addWidget(views)
         self.stack.addWidget(self.elsewhere)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
+        layout.addWidget(self.tab_row)
         layout.addWidget(
             panel("strip", row(self.back, self.reload, self.address, self.other,
                                margins=(10, 8, 10, 8)))
@@ -82,22 +100,66 @@ class BrowserPane(QWidget):
         )  # fmt: skip
         layout.addLayout(self.stack, 1)
 
-    def _go(self) -> None:
-        self.web.load(QUrl.fromUserInput(self.address.text().strip()))
+    @property
+    def web(self) -> WebTab | None:
+        return self.views.currentWidget()
 
-    def _moved(self, url: QUrl) -> None:
-        self.address.setText(url.toDisplayString())
+    def add_tab(self, name: str, url: str, on_close) -> WebTab:
+        """Open a tab and show it, without announcing the change."""
+        tab = WebTab(self.profiles.get(name), url)
+        self.views.addWidget(tab)
+        blocker = QSignalBlocker(self.bar)
+        index = self.bar.addTab("New chat")
+        close = close_button(lambda: on_close(tab), "Close this chat")
+        self.bar.setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
+        self.bar.setCurrentIndex(index)
+        blocker.unblock()
+        tab.titleChanged.connect(lambda title: self._title(tab, title))
+        tab.iconChanged.connect(lambda icon: self.bar.setTabIcon(self.views.indexOf(tab), icon))
+        tab.urlChanged.connect(lambda _url: self.show_address())
+        self.show_tab()
+        return tab
+
+    def remove_tab(self, tab: WebTab) -> None:
+        blocker = QSignalBlocker(self.bar)
+        self.bar.removeTab(self.views.indexOf(tab))
+        self.views.removeWidget(tab)
+        blocker.unblock()
+        tab.dispose()
+        self.show_tab()
+
+    def tabs(self) -> list[WebTab]:
+        return [self.views.widget(i) for i in range(self.views.count())]
+
+    def show_tab(self) -> None:
+        self.views.setCurrentIndex(self.bar.currentIndex())
+        self.show_address()
+
+    def _title(self, tab: WebTab, title: str) -> None:
+        index = self.views.indexOf(tab)
+        title = clean(title)
+        short = title if len(title) <= 28 else title[:27] + "\u2026"
+        self.bar.setTabText(index, short.replace("&", "&&"))
+        self.bar.setTabToolTip(index, html.escape(title))
+
+    def _go(self) -> None:
+        if self.web:
+            self.web.load(QUrl.fromUserInput(self.address.text().strip()))
+
+    def show_address(self) -> None:
+        self.address.setText(self.web.url().toDisplayString() if self.web else "")
         self.address.setCursorPosition(0)
 
     def set_window_mode(self, separate: bool) -> None:
         self.stack.setCurrentIndex(1 if separate else 0)
+        self.tab_row.setVisible(not separate)
         self.other.setText("Show it here" if separate else "Open in Edge instead")
         for widget in (self.back, self.reload, self.address):
             widget.setEnabled(not separate)
 
     def show_report(self, report: dict) -> None:
         for part, (light, state, _) in self.parts.items():
-            color, text = STATES[report[part]]
+            color, text = LATER.get((part, report[part])) or STATES[report[part]]
             light.set(color)
             state.setText(text)
 
@@ -112,18 +174,19 @@ class MainWindow(QMainWindow):
     def __init__(self, project: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("Wild Harness")
+        self.setWindowIcon(app_icon())
         self.saved = QSettings(str(home() / "window.ini"), QSettings.Format.IniFormat)
         self.project: Path | None = None
         self.site: Site | None = None
         self.report: dict = {}
         self._picking = ""
         self._busy = False
+        self._window_talk = None  # the conversation when the site has its own window
 
         self.backend = Backend()
         self.editor = EditorPane()
         self.browser = BrowserPane()
         self.assistant = AssistantPanel()
-        self.driver = EmbeddedDriver(self.browser.web)
         self._build()
         self._connect()
 
@@ -208,6 +271,8 @@ class MainWindow(QMainWindow):
         self.editor.changed.connect(self._show_place)
 
         browser, backend, panel_ = self.browser, self.backend, self.assistant
+        browser.bar.currentChanged.connect(self._tab_changed)
+        browser.plus.clicked.connect(self.new_chat)
         browser.other.clicked.connect(self._switch_window)
         browser.detect.clicked.connect(backend.detect_again)
         browser.outlines.toggled.connect(backend.set_outlines)
@@ -216,8 +281,8 @@ class MainWindow(QMainWindow):
 
         panel_.send.connect(self.send)
         panel_.stop.connect(backend.stop)
-        panel_.new_chat.connect(self._new_chat)
-        panel_.read_again.connect(backend.read_again)
+        panel_.new_chat.connect(self.new_chat)
+        panel_.read_again.connect(self._read_again)
         panel_.allow.connect(self._allow)
         panel_.always.connect(self._always)
         panel_.decline.connect(self._decline)
@@ -282,7 +347,6 @@ class MainWindow(QMainWindow):
         folder = folder.resolve()
         if folder != self.project and self.editor.settle_unsaved("The project is about to change."):
             self.editor.close_all()
-            self.assistant.clear()
             self.open_project(folder)
             if self.site:
                 self.open_site(self.site.name)  # the old conversation is about the old project
@@ -309,15 +373,60 @@ class MainWindow(QMainWindow):
             return
         self.saved.setValue("site", name)
         self.sites.setCurrentText(name)
-        self.report = {}
+        for tab in self.browser.tabs():
+            self._drop_tab(tab)
+        if self._window_talk:
+            self.assistant.close_conversation(self._window_talk)
+            self._window_talk = None
         self.browser.set_window_mode(self.site.window)
         if self.site.window:
-            self.browser.web.close_site()
+            self._window_talk = self.assistant.open_conversation()
+            self.report = {}
             self.backend.set_site(self.site, None)
+            self._check()
         else:
-            self.browser.web.open_site(name, self.site.url)
-            self.backend.set_site(self.site, self.driver)
-        self._check()
+            self._add_tab()
+
+    # --- browser tabs: each one is a chat with its own conversation -------------------
+
+    def new_chat(self) -> None:
+        if self._busy or not self.site:
+            return
+        if self.site.window:
+            self.assistant.close_conversation(self._window_talk)
+            self._window_talk = self.assistant.open_conversation()
+            self._working(True)
+            self.backend.new_window_tab()
+        else:
+            self._add_tab()
+
+    def _add_tab(self) -> None:
+        tab = self.browser.add_tab(self.site.name, self.site.url, self.close_chat)
+        tab.conversation = self.assistant.open_conversation()
+        self._tab_changed()
+
+    def _tab_changed(self, _index: int = 0) -> None:
+        self.browser.show_tab()
+        if tab := self.browser.web:
+            self.assistant.show_conversation(tab.conversation)
+            self.report = {}
+            self.backend.set_site(self.site, tab.driver)
+            self._check()
+
+    def close_chat(self, tab: WebTab) -> None:
+        if self._busy:
+            return
+        current = tab is self.browser.web
+        self._drop_tab(tab)
+        if not self.browser.tabs():
+            self._add_tab()
+        elif current:
+            self._tab_changed()
+
+    def _drop_tab(self, tab: WebTab) -> None:
+        self.backend.forget(tab.driver)
+        self.assistant.close_conversation(tab.conversation)
+        self.browser.remove_tab(tab)
 
     def add_site(self) -> None:
         dialog = AddSite(self)
@@ -331,7 +440,12 @@ class MainWindow(QMainWindow):
             return
         dialog = Settings(self, self.site)
         if dialog.exec():
-            self.open_site(dialog.site.name)
+            moved = dialog.site.url != self.site.url
+            self.site = dialog.site
+            if moved:
+                self.open_site(self.site.name)
+            else:
+                self.backend.update_site(self.site)
             if dialog.mcp_changed:
                 self.backend.reload_servers()
 
@@ -371,11 +485,6 @@ class MainWindow(QMainWindow):
                 "The message box was not found. Sign in on the Browser tab if needed, or press "
                 "Pick there and click the box."
             )
-        elif r["reply"] == "missing":
-            problem = (
-                "Send one short message on the website yourself, so that its replies can be "
-                "found. If they are not, press Pick for the reply text."
-            )
         self.assistant.set_problem(problem)
         if not self._busy and not self._picking:
             self._say("Setup needed" if problem else "Ready", "accent" if problem else "ok")
@@ -404,17 +513,19 @@ class MainWindow(QMainWindow):
             return
         self.assistant.ask.clear()
         self.assistant.add_you(text)
+        self._working(True)  # at once, so the tab cannot be changed before the turn starts
         self.backend.send(text)
 
-    def _new_chat(self) -> None:
-        self.assistant.clear()
-        self.backend.new_chat()
+    def _read_again(self) -> None:
+        if not self._busy:
+            self._working(True)
+            self.backend.read_again()
 
     def _working(self, busy: bool) -> None:
         self._busy = busy
         self.assistant.set_busy(busy)
         for widget in (self.projects, self.browse, self.sites, self.add, self.settings,
-                       self.browser.other):  # fmt: skip
+                       self.browser.other, self.browser.tab_row):  # fmt: skip
             widget.setEnabled(not busy)
         self.editor.reload_unchanged()
         if busy:
@@ -492,5 +603,7 @@ class MainWindow(QMainWindow):
         self.saved.setValue("geometry", self.saveGeometry())
         self.saved.sync()
         self.backend.close()
-        self.browser.web.dispose()
+        for tab in self.browser.tabs():
+            self.browser.remove_tab(tab)
+        self.browser.profiles.dispose()
         event.accept()

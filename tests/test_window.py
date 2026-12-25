@@ -2,20 +2,22 @@
 
 import json
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QTabBar
 
 from wild_harness import window as window_module
 from wild_harness.chat import LABELS
 from wild_harness.dialogs import AddSite, Settings
 from wild_harness.editor import EditorPane, FileEditor
 from wild_harness.sites import Site, load_site
-from wild_harness.theme import apply
+from wild_harness.theme import C, app_icon, apply
 from wild_harness.window import BROWSER, EDITOR, MainWindow
 
 EDIT = """Changing it.
@@ -109,7 +111,7 @@ def teach(w, server):
     until(lambda: w.report.get("input") == "found")
     server.replies.append("Hello by hand.")
     js(w, "box.value = 'hi'; document.querySelector('[type=submit]').click()")
-    until(lambda: w.assistant.send_button.isEnabled())
+    until(lambda: w.report.get("reply") == "found")
     server.received.clear()
 
 
@@ -125,8 +127,7 @@ def test_only_the_chosen_tab_is_on_top(make):
 def test_detects_parts_and_completes_a_turn(make, server, project):
     w = make()
     until(lambda: w.report.get("input") == "found")
-    assert "Send one short message" in w.assistant.notice.text()
-    assert not w.assistant.send_button.isEnabled()
+    assert w.assistant.send_button.isEnabled()  # the message box alone is enough
     teach(w, server)
     site = load_site("fake")
     assert site.input == 'textarea[name="msg"]' and site.reply == '[data-role="assistant"]'
@@ -148,6 +149,72 @@ def test_detects_parts_and_completes_a_turn(make, server, project):
     assert (project / "a.vhd").read_bytes() == b'begin\r\n  q <= "<b>" & d;\r\nend;\r\n'
     assert "<b>" in w.editor.current().toPlainText() and w.editor.diff is None
     assert "a.vhd saved" in server.received[1] and "@@tool" not in log_text(w)
+
+
+def test_parts_are_learned_one_after_the_other(make, server, project):
+    w = make("?plain&late")
+    until(lambda: w.report.get("input") == "found")
+    assert w.report["send"] == w.report["reply"] == "missing"
+    server.replies += [EDIT, "Second.\n~~~~\ncode\n~~~~\nend"]
+    w.send("Wrap q")
+    until(lambda: w.assistant.approval)
+    site = load_site("fake")
+    assert site.send == "button.round" and site.reply == "div.from-it"
+    w.assistant.allow_button.click()
+    until(lambda: "Second." in log_text(w))
+    assert b"<b>" in (project / "a.vhd").read_bytes()
+
+
+def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
+    w = make()
+    teach(w, server)
+    server.replies += ["Answer one.", "Answer two.", "Answer three."]
+    w.send("first")
+    until(lambda: "Answer one." in log_text(w))
+    first = w.browser.web
+    w.assistant.reset.click()
+    second = w.browser.web
+    w.tabs.setCurrentIndex(1)
+    spin(0.2)
+    row = w.browser.tab_row
+    corner = row.mapTo(w, row.rect().center())
+    shot = w.grab().toImage()
+    ratio = shot.devicePixelRatio()
+    seen = shot.pixelColor(int((corner.x() + 150) * ratio), int(corner.y() * ratio))
+    assert seen.name() == C["panel"]  # nothing of the editor behind shows through
+    assert second is not first and w.browser.bar.count() == 2
+    assert w.assistant.conversations.currentWidget() is second.conversation
+    until(lambda: w.report.get("input") == "found")
+    w.send("second")
+    assert not w.browser.tab_row.isEnabled()  # no switching while the AI is at work
+    until(lambda: "Answer two." in log_text(w) and not w._busy)
+    assert "@@tool" in server.received[1]  # a new chat gets the instructions again
+
+    w.browser.bar.setCurrentIndex(0)
+    assert w.browser.web is first
+    assert w.assistant.conversations.currentWidget() is first.conversation
+    until(lambda: w.report.get("input") == "found")
+    w.send("third")
+    until(lambda: "Answer three." in log_text(w) and not w._busy)
+    assert server.received[2] == "third"
+
+    close = w.browser.bar.tabButton(0, QTabBar.ButtonPosition.RightSide)
+    close.click()
+    assert w.browser.tabs() == [second] and w.browser.web is second
+    w.browser.bar.tabButton(0, QTabBar.ButtonPosition.RightSide).click()
+    assert len(w.browser.tabs()) == 1 and w.browser.web is not second  # never without a chat
+    until(lambda: w.report.get("input") == "found")
+    assert "closed" not in log_text(w)
+
+
+def test_launch_message_and_icon(app):
+    done = subprocess.run(
+        [sys.executable, "-c", "import wild_harness.app as a, sys; "
+         "sys.modules['PySide6.QtWidgets'] = None; a.main()"],
+        capture_output=True, text=True, timeout=20,
+    )  # fmt: skip
+    assert done.stdout == "Launching Wild Harness...\n"  # printed before Qt starts loading
+    assert not app_icon().pixmap(32, 32).toImage().allGray()
 
 
 def test_decline_with_a_reason_and_command_approval(make, server, project):
@@ -239,11 +306,10 @@ def test_rich_text_box_and_iframe(make, server):
     until(lambda: "Rich reply." in log_text(w))
     assert "  line two" in server.received[0]
 
-    w.assistant.clear()
     Site(name="framed", url=server.url + "framed", submit="auto", min_delay=0, stable_seconds=0.6,
          reply='[data-role="assistant"]').save()  # fmt: skip
     w.open_site("framed")
-    until(lambda: w.report.get("input") == "found" and w.site.name == "framed")
+    until(lambda: w.report.get("input") == "found")
     assert load_site("framed").frame == "localhost"
 
 
@@ -282,6 +348,12 @@ def test_separate_browser_window(make, server):
     server.replies += ["From the other window."]
     w.send("hello")
     until(lambda: "From the other window." in log_text(w))
+    server.replies += ["In a new tab."]
+    w.new_chat()
+    until(lambda: not w._busy and w.report.get("input") == "found", 20)
+    assert len(w.backend.chat.driver._browser.contexts[0].pages) == 2
+    w.send("again")
+    until(lambda: "In a new tab." in log_text(w))
     process = w.backend.chat.driver._process
     process.terminate()
     until(lambda: "closed" in log_text(w))

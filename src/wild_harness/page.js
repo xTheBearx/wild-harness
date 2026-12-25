@@ -68,6 +68,18 @@ window.__wh ??= (() => {
   const label = (e) => [e.getAttribute("aria-label"), e.getAttribute("data-testid"), e.title, e.id, e.innerText, e.value]
     .filter((v) => typeof v === "string").join(" ").toLowerCase();
 
+  const SKIP = /stop|cancel|voice|dictat|micro|attach|upload|file|model/;
+  const content = (box) => ("value" in box ? box.value : box.innerText).trim();
+  function near(box) { // the buttons around the message box
+    let area = box;
+    for (let i = 0; i < 5 && parent(area) && parent(area) !== document.body; i++) area = parent(area);
+    return [...area.querySelectorAll("button, [role=button]")].filter((b) => visible(b) && enabled(b));
+  }
+  // Which buttons are usable while the box is empty. One that joins them once there is text
+  // is the send button, even if nothing about it says so.
+  let idle = null;
+  const noteIdle = (box) => { if (!content(box)) idle = new WeakSet(near(box)); };
+
   function detect() {
     const out = {input: "", send: "", reply: ""};
     if (all("input[type=password]").some(visible)) return out; // a sign-in page
@@ -80,9 +92,14 @@ window.__wh ??= (() => {
       out.input = control(box);
       for (let area = parent(box), i = 0; area && i < 6 && !out.send; area = parent(area), i++) {
         const buttons = [...area.querySelectorAll("button, [role=button], input[type=submit]")]
-          .filter((b) => visible(b) && !/stop|cancel|voice|dictat|micro|attach|upload|file|model/.test(label(b)));
-        const send = buttons.find((b) => /\b(send|submit|ask)\b|send/.test(label(b))) ?? buttons.find((b) => b.type === "submit");
+          .filter((b) => visible(b) && !SKIP.test(label(b)));
+        const send = buttons.find((b) => /\b(send|submit|ask)\b|send/.test(label(b))) ?? buttons.find((b) => b.getAttribute("type") === "submit");
         if (send) out.send = control(send);
+      }
+      noteIdle(box);
+      if (!out.send && idle && content(box)) {
+        const revealed = near(box).filter((b) => !idle.has(b) && !SKIP.test(label(b))).at(-1);
+        if (revealed) out.send = control(revealed);
       }
     }
     out.reply = REPLY.find((s) => all(s).some((e) => visible(e) && !(box && e.contains(box)))) ?? "";
@@ -104,6 +121,35 @@ window.__wh ??= (() => {
     };
   }
 
+  // Finds the reply to a message that was just sent, on a page whose replies are not known
+  // yet: the longest text that follows the message inside the conversation.
+  const squash = (t) => (t ?? "").replace(/\s+/g, "");
+  function learn(s, message) {
+    const box = first(s.input), needle = squash(message).slice(0, 300);
+    const holds = (e) => {
+      if (e === box || e === layer || !squash(e.innerText).includes(needle)) return false;
+      return !(box && e.contains(box)) || squash(e.innerText).replace(squash(box.innerText), "").includes(needle);
+    };
+    if (!holds(document.body)) return {sent: false, selector: "", text: ""};
+    let user = document.body;
+    for (let next = user; next; next = [...user.children].findLast(holds)) user = next;
+    const wordy = (e) => {
+      const buttons = [...e.querySelectorAll("button, [role=button]")].map((b) => squash(b.innerText)).join("");
+      return visible(e) && !e.matches("button, [role=button]") && squash(e.innerText).length > buttons.length;
+    };
+    let reply = null;
+    for (let n = user; !reply && n.parentElement && !(box && n.parentElement.contains(box) && n.contains(box)); n = n.parentElement) {
+      for (let e = n.nextElementSibling; e; e = e.nextElementSibling)
+        if (!(box && e.contains(box)) && wordy(e) && (!reply || e.innerText.length > reply.innerText.length)) reply = e;
+      if (box && n.parentElement.contains(box)) break; // beyond here is the page around the chat
+    }
+    if (!reply) return {sent: true, selector: "", text: ""};
+    const text = reply.innerText;
+    for (let next = reply; next; next = [...reply.children].find((c) => squash(c.innerText) === squash(text) && !c.matches("p, pre, ul, ol, table, h1, h2, h3, h4")))
+      reply = next;
+    return {sent: true, selector: replies(reply, user), text};
+  }
+
   function read(s) {
     const last = all(s.reply).at(-1);
     if (!last) return {text: "", blocks: []};
@@ -118,6 +164,7 @@ window.__wh ??= (() => {
   function fill(s, text, hosts) {
     const box = allowed(hosts) && first(s.input);
     if (!box) return false;
+    noteIdle(box);
     box.focus();
     if ("value" in box) {
       const proto = box.localName === "textarea" ? HTMLTextAreaElement : HTMLInputElement;
@@ -227,5 +274,5 @@ window.__wh ??= (() => {
   }
   const pickResult = () => { const r = result; result = null; return r; };
 
-  return {detect, state, read, fill, typed, send, marks, pickStart, pickStop, pickResult};
+  return {detect, state, learn, read, fill, typed, send, marks, pickStart, pickStop, pickResult};
 })();

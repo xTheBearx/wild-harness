@@ -28,6 +28,8 @@ class Chat:
         self._baseline: tuple[int, str] = (0, "")
         self._waiting = False  # a message was sent and its reply not yet read
         self._last_send = 0.0
+        self._message = ""
+        self.introduced = False  # the AI has been given its instructions in this chat
 
     @property
     def _selectors(self) -> dict:
@@ -157,10 +159,6 @@ class Chat:
                 self.ui.hint("Waiting for the message box. Sign in on the Browser tab if needed")
             await asyncio.sleep(0.4)
 
-    async def new_chat(self) -> None:
-        await self.driver.goto(self.site.url)
-        self._waiting = False
-
     async def send(self, text: str) -> None:
         state = await self.ready()
         if self._waiting:
@@ -182,7 +180,7 @@ class Chat:
                 f"The site did not accept the whole message ({len(typed)} of {len(text)} "
                 "characters). Lower the longest message in Settings."
             )
-        self._waiting = True
+        self._waiting, self._message = True, text
         if self.site.submit == "manual":
             self.ui.press_send(True)
             await self.driver.show()
@@ -191,14 +189,25 @@ class Chat:
         self._last_send = time.monotonic()
 
     async def _press_send(self) -> None:
-        for _ in range(50):  # many sites enable the button only a moment after typing
+        for attempt in range(50):  # many sites show or enable the button only after typing
             try:
+                if (not self.site.send and attempt < 10) or attempt == 15:
+                    await self._find_send()
+                    if not self.site.send:
+                        await asyncio.sleep(0.2)
+                        continue
                 if await self._call("send", self._selectors, self.site.hosts):
                     return
             except PageBusy:
                 pass
             await asyncio.sleep(0.2)
         raise BrowserError("The send button could not be pressed. Pick it again on the page.")
+
+    async def _find_send(self) -> None:
+        found = (await self._call("detect"))["send"]
+        if found and found != self.site.send:
+            self.site.send = found
+            self.ui.found()
 
     async def _settle(self, state: dict) -> dict:
         since = time.monotonic()
@@ -216,7 +225,41 @@ class Chat:
         finally:
             self.ui.press_send(False)
 
+    async def _learn_reply(self) -> None:
+        """Find out where replies appear, by watching what follows the message just sent."""
+        last, since = None, time.monotonic()
+        while not self.site.reply:  # the regular survey may recognise it first
+            await asyncio.sleep(0.3)
+            state = await self._state()
+            idle = time.monotonic() - since
+            if state is None:
+                if idle > 20:
+                    raise BrowserError("The browser is no longer on the chat page.")
+                continue
+            try:
+                now = await self._call("learn", self._selectors, self._message)
+            except PageBusy:
+                continue
+            if now["sent"]:
+                self.ui.press_send(False)
+            if now != last or state["busy"]:
+                last, since = now, time.monotonic()
+                continue
+            wait = self.site.stable_seconds * (10 if incomplete(now["text"]) else 1)
+            if now["selector"] and idle >= wait:
+                self.site.reply = now["selector"]
+                self.ui.found()
+            elif (now["text"] and idle >= wait * 3) or (
+                idle > self.site.reply_timeout and (now["sent"] or self.site.submit == "auto")
+            ):
+                raise BrowserError(
+                    "The reply could not be found on the page. On the Browser tab, press Pick for "
+                    "the reply text. Then read the latest reply."
+                )
+
     async def _wait_reply(self) -> Reply:
+        if not self.site.reply:
+            await self._learn_reply()
         last = self._baseline
         since = time.monotonic()
         started = False

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -54,6 +55,27 @@ class AskBox(QPlainTextEdit):
             super().keyPressEvent(event)
 
 
+class Conversation(QScrollArea):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines = QVBoxLayout()
+        self.lines.setContentsMargins(0, 0, 6, 0)
+        self.lines.setSpacing(11)
+        self.lines.addStretch(1)
+        inner = QWidget(objectName="log")
+        inner.setLayout(self.lines)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(inner)
+
+    def add(self, widget: QWidget) -> None:
+        self.lines.insertWidget(self.lines.count() - 1, widget)
+        QTimer.singleShot(30, self, self._to_end)
+
+    def _to_end(self) -> None:
+        self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+
+
 class AssistantPanel(QFrame):
     send = Signal(str)
     stop = Signal()
@@ -71,16 +93,7 @@ class AssistantPanel(QFrame):
         self._busy = False
         self._problem = ""
 
-        self.log = QVBoxLayout()
-        self.log.setContentsMargins(0, 0, 6, 0)
-        self.log.setSpacing(11)
-        self.log.addStretch(1)
-        inner = QWidget(objectName="log")
-        inner.setLayout(self.log)
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setWidget(inner)
+        self.conversations = QStackedWidget()
 
         self.reset = button("New chat", self.new_chat.emit)
         self.notice = label(dim=True)
@@ -96,7 +109,7 @@ class AssistantPanel(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(11)
         layout.addLayout(row(label("Assistant", strong=True), None, self.reset))
-        layout.addWidget(self.scroll, 1)
+        layout.addWidget(self.conversations, 1)
         layout.addWidget(self.notice)
         layout.addWidget(self.ask)
         layout.addLayout(row(self.servers, None, self.stop_button, self.send_button))
@@ -109,10 +122,22 @@ class AssistantPanel(QFrame):
     # --- conversation -----------------------------------------------------------------
 
     def _add(self, widget: QWidget) -> QWidget:
-        self.log.insertWidget(self.log.count() - 1, widget)
-        bar = self.scroll.verticalScrollBar()
-        QTimer.singleShot(30, lambda: bar.setValue(bar.maximum()))
+        self.conversations.currentWidget().add(widget)
         return widget
+
+    def open_conversation(self) -> Conversation:
+        """Start an empty conversation and show it."""
+        conversation = Conversation()
+        self.conversations.addWidget(conversation)
+        self.conversations.setCurrentWidget(conversation)
+        return conversation
+
+    def show_conversation(self, conversation: Conversation) -> None:
+        self.conversations.setCurrentWidget(conversation)
+
+    def close_conversation(self, conversation: Conversation) -> None:
+        self.conversations.removeWidget(conversation)
+        conversation.deleteLater()
 
     def _boxed(self, name: str, *items) -> QWidget:
         layout = QVBoxLayout()
@@ -143,12 +168,6 @@ class AssistantPanel(QFrame):
         if can_read:
             layout.addLayout(row(button("Read latest reply", self.read_again.emit), None))
         self._add(line)
-
-    def clear(self) -> None:
-        while self.log.count() > 1:
-            if widget := self.log.takeAt(0).widget():
-                widget.deleteLater()
-        self._card = self._send_card = None
 
     # --- approvals --------------------------------------------------------------------
 

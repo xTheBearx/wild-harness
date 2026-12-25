@@ -8,14 +8,13 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
-
-from .sites import SiteError, load_site, site_names
+# Qt takes a moment to load, so it is imported only after the launch message is printed.
 
 
 def browser_flags() -> str:
     """Allow Windows sign-in (Kerberos/NTLM) to the hosts the user listed for each site."""
+    from .sites import SiteError, load_site, site_names
+
     servers = []
     for name in site_names():
         try:
@@ -27,6 +26,9 @@ def browser_flags() -> str:
 
 
 def show_crash(kind, value, trace) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+
     traceback.print_exception(kind, value, trace)
     box = QMessageBox(QMessageBox.Icon.Critical, "Wild Harness", f"{kind.__name__}: {value}")
     box.setTextFormat(Qt.TextFormat.PlainText)
@@ -38,17 +40,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="wild-harness")
     parser.add_argument("project", nargs="?", type=Path, help="project folder to open")
     args = parser.parse_args()
+    print("Launching Wild Harness...", flush=True)
 
     # Qt's browser reads its flags once, when it starts.
     flags = f"{os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '')} {browser_flags()}".strip()
     if flags:
         os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags
+    if sys.platform == "win32":
+        import ctypes
 
-    from .theme import apply
+        # Without its own id, the taskbar shows Python's icon.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("WildHarness")
+
+    from PySide6.QtWidgets import QApplication
+
+    from .theme import app_icon, apply
     from .window import MainWindow
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Wild Harness")
+    app.setWindowIcon(app_icon())
     apply(app)
     sys.excepthook = show_crash
     window = MainWindow(args.project)

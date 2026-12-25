@@ -14,9 +14,9 @@ from PySide6.QtWebEngineCore import (
 )  # fmt: skip
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QDialog, QInputDialog, QLineEdit, QMessageBox, QVBoxLayout
-from shiboken6 import delete, isValid
+from shiboken6 import delete
 
-from .driver import BrowserError, Driver, PageBusy, script, unpack
+from .driver import Driver, PageBusy, TabClosed, script, unpack
 from .sites import home
 
 WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value  # apart from the page's own scripts
@@ -117,41 +117,44 @@ class Page(QWebEnginePage):
             box.open()
 
 
-class WebPane(QWebEngineView):
-    """The built-in browser. Each website keeps its sign-in in its own profile."""
+class WebTab(QWebEngineView):
+    """One tab of the built-in browser, holding one chat."""
+
+    def __init__(self, profile: QWebEngineProfile, url: str) -> None:
+        super().__init__()
+        self.site_page: Page | None = Page(profile, self)
+        self.setPage(self.site_page)
+        self.driver = EmbeddedDriver(self)
+        self.site_page.load(QUrl(url))
+
+    def dispose(self) -> None:
+        page, self.site_page = self.site_page, None
+        if page:
+            delete(page)
+        self.deleteLater()
+
+
+class Profiles:
+    """Each website keeps its sign-in in its own profile, shared by its tabs."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self._profiles: dict[str, QWebEngineProfile] = {}
-        self.site_page: Page | None = None
+        self._open: dict[str, QWebEngineProfile] = {}
 
-    def open_site(self, name: str, url: str) -> None:
-        self.close_site()
-        if name not in self._profiles:
+    def get(self, name: str) -> QWebEngineProfile:
+        if name not in self._open:
             folder = home() / "web" / name
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             profile = QWebEngineProfile(name)
             profile.setPersistentStoragePath(str(folder))
             profile.setCachePath(str(folder / "cache"))
-            self._profiles[name] = profile
-        self.site_page = Page(self._profiles[name], self)
-        self.setPage(self.site_page)
-        self.site_page.load(QUrl(url))
-
-    def close_site(self) -> None:
-        if self.site_page:
-            old, self.site_page = self.site_page, None
-            self.setPage(QWebEnginePage(self))  # deletes the old page, which this view owns
-            if isValid(old):
-                delete(old)
+            self._open[name] = profile
+        return self._open[name]
 
     def dispose(self) -> None:
-        """Pages must be gone before their profiles, or the sign-in may not be saved."""
-        self.site_page = None
-        delete(self.page())
-        for profile in self._profiles.values():
+        """Every page must be gone before this, or the sign-in may not be saved."""
+        for profile in self._open.values():
             delete(profile)
-        self._profiles.clear()
+        self._open.clear()
 
 
 class EmbeddedDriver(QObject, Driver):
@@ -159,9 +162,9 @@ class EmbeddedDriver(QObject, Driver):
 
     _run = Signal(object)
 
-    def __init__(self, pane: WebPane) -> None:
+    def __init__(self, tab: WebTab) -> None:
         QObject.__init__(self)
-        self.pane = pane
+        self.tab = tab
         self._run.connect(lambda work: work(), Qt.ConnectionType.QueuedConnection)
         self._main = threading.get_ident()
 
@@ -182,11 +185,11 @@ class EmbeddedDriver(QObject, Driver):
                 pass  # the program is closing
 
         def guarded() -> None:
-            if self.pane.site_page is None:
-                reply(BrowserError("The browser is closed."))
+            if self.tab.site_page is None:
+                reply(TabClosed())
                 return
             try:
-                work(self.pane.site_page, reply)
+                work(self.tab.site_page, reply)
             except RuntimeError:  # the page went away
                 reply(PageBusy())
 
@@ -221,11 +224,3 @@ class EmbeddedDriver(QObject, Driver):
             where.runJavaScript(code, WORLD, reply)
 
         return unpack(await self._ask(work))
-
-    async def goto(self, url: str) -> None:
-        def work(page, reply) -> None:
-            page.load(QUrl(url))
-            reply(None)
-
-        await self._ask(work)
-        await asyncio.sleep(0.5)  # let the old page go before anyone looks for the message box

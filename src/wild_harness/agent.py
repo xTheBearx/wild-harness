@@ -27,7 +27,7 @@ def describe(call: Call) -> str:
 
 class Agent:
     def __init__(self, chat, mcp: McpTools, project: Path, ui) -> None:
-        self.chat = chat  # anything with send(text), wait_reply() and new_chat()
+        self.chat = chat  # anything with send(text) and wait_reply()
         self.mcp = mcp
         self.ui = ui
         self.project = project
@@ -39,7 +39,6 @@ class Agent:
             )  # fmt: skip
             more = Tool("list_mcp_tools", "List all MCP tools.", {}, self._list_mcp)
             self.tools |= {extra.name: extra, more.name: more}
-        self.introduced = False
 
     async def _describe(self, name: str) -> str:
         return self.mcp.describe(name)
@@ -73,14 +72,10 @@ class Agent:
             lines.append(f"- {hidden} more MCP tools; call list_mcp_tools to see them.")
         return "\n".join(lines)
 
-    async def new_chat(self) -> None:
-        await self.chat.new_chat()
-        self.introduced = False
-
     async def turn(self, request: str) -> None:
         limit = self.chat.site.max_chars
         message = request
-        if not self.introduced:
+        if not self.chat.introduced:
             message = INSTRUCTIONS.format(
                 project=self.project.name, system=platform.system(),
                 tools=self._tool_list(limit // 3), request=request,
@@ -91,7 +86,7 @@ class Agent:
                 "Put the text in a file and ask the AI to read it."
             )
         await self.chat.send(message)
-        self.introduced = True
+        self.chat.introduced = True
         await self.resume()
 
     async def resume(self) -> None:

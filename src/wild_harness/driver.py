@@ -29,6 +29,10 @@ class BrowserError(Exception):
     """A problem the user has to deal with."""
 
 
+class TabClosed(BrowserError):
+    """The tab was closed in this window, so there is nothing to report."""
+
+
 class PageBusy(Exception):
     """The page is loading or moving; try again in a moment."""
 
@@ -62,9 +66,6 @@ class Driver:
         raise NotImplementedError
 
     async def call(self, frame: str, function: str, *args) -> object:
-        raise NotImplementedError
-
-    async def goto(self, url: str) -> None:
         raise NotImplementedError
 
     async def show(self) -> None:
@@ -201,9 +202,12 @@ class WindowDriver(Driver):
             raise PageBusy from None
         return unpack(raw)
 
-    async def goto(self, url: str) -> None:
+    async def new_tab(self) -> None:
+        """Open the site in a new tab, which then becomes the one in use."""
+        url = self.site.url
+        self._page()  # raises if the window is gone
         try:
-            await self._page().goto(url)
+            await (await self._browser.contexts[0].new_page()).goto(url)
         except PlaywrightError as e:
             raise BrowserError(f"Could not open {url}: {e.message.splitlines()[0]}") from e
 

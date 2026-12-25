@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, Signal
 
 from .agent import Agent
 from .chat import Chat
-from .driver import BrowserError, Driver, PageBusy, WindowDriver
+from .driver import BrowserError, Driver, PageBusy, TabClosed, WindowDriver
 from .mcp_client import McpTools
 from .sites import Site, home
 from .tools import ToolError
@@ -58,6 +58,7 @@ class Backend(QObject):
         self._turn: asyncio.Task | None = None
         self._pick: asyncio.Task | None = None
         self._watch: asyncio.Task | None = None
+        self._chats: dict[Driver, Chat] = {}  # one for each browser tab
         self._mcp_task: asyncio.Task | None = None
         self._mcp_stop = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -92,8 +93,16 @@ class Backend(QObject):
             self._submit(self._set_project(self.agent.project))
 
     def set_site(self, site: Site | None, driver: Driver | None) -> None:
-        """Use a site. driver is the built-in browser, or None for a separate window."""
+        """Use a site in one tab of the built-in browser, or in a separate window (None)."""
         self._submit(self._set_site(copy.deepcopy(site), driver))
+
+    def update_site(self, site: Site) -> None:
+        """Use changed settings without reopening the page."""
+        self._submit(self._update_site(copy.deepcopy(site)))
+
+    def forget(self, driver: Driver) -> None:
+        """A tab was closed."""
+        self.loop.call_soon_threadsafe(self._chats.pop, driver, None)
 
     def send(self, text: str) -> None:
         self._submit(self._start(lambda: self.agent.turn(text)))
@@ -105,8 +114,14 @@ class Backend(QObject):
 
         self._submit(self._start(resume))
 
-    def new_chat(self) -> None:
-        self._submit(self._start(lambda: self.agent.new_chat()))
+    def new_window_tab(self) -> None:
+        async def work() -> None:
+            await self.chat.driver.new_tab()
+            self.chat = Chat(self.chat.site, self.chat.driver, self)
+            self.agent.chat = self.chat
+            await self._watch_chat()
+
+        self._submit(self._start(work))
 
     def stop(self) -> None:
         self.loop.call_soon_threadsafe(lambda: self._turn and self._turn.cancel())
@@ -159,6 +174,9 @@ class Backend(QObject):
 
     def press_send(self, wanted: bool) -> None:
         self.send_wanted.emit(wanted)
+
+    def found(self) -> None:
+        self.site_changed.emit(copy.deepcopy(self.chat.site))
 
     async def approve(
         self, title: str, detail: str = "", always_key: str = "", change: tuple | None = None
@@ -219,11 +237,20 @@ class Backend(QObject):
             if driver is None:
                 driver = WindowDriver(site)
                 await driver.start()
-            self.chat = Chat(site, driver, self)
-            if self.agent:
-                self.agent.chat = self.chat
-                self.agent.introduced = False
-            self._watch = asyncio.create_task(self._watching(self.chat))
+            self.chat = self._chats.setdefault(driver, Chat(site, driver, self))
+            self.chat.site = site  # another tab may have learned more about it
+            await self._watch_chat()
+
+    async def _watch_chat(self) -> None:
+        await self._cancel(self._watch)
+        self._watch = asyncio.create_task(self._watching(self.chat))
+
+    async def _update_site(self, site: Site) -> None:
+        async with self._lock:
+            if self.chat and self.chat.site.name == site.name:
+                self.chat.site = site
+                if isinstance(self.chat.driver, WindowDriver):
+                    self.chat.driver.site = site
 
     async def _watching(self, chat: Chat) -> None:
         """Keep the "found" lights and outlines up to date."""
@@ -232,6 +259,8 @@ class Backend(QObject):
                 await self._survey(chat=chat)
             except PageBusy:
                 pass
+            except TabClosed:
+                return
             except BrowserError as e:
                 self.failed.emit(str(e), False)
                 self.surveyed.emit({"closed": True})
@@ -249,12 +278,16 @@ class Backend(QObject):
         self.surveyed.emit(report)
 
     async def _start(self, work) -> None:
-        if self._turn or not self.agent or not self.chat:
+        if self._turn:
             return
         self._turn = asyncio.current_task()
-        self.agent.chat = self.chat
         self.working.emit(True)
         try:
+            async with self._lock:  # a change of tab, site or project comes first
+                pass
+            if not self.agent or not self.chat:
+                raise BrowserError("The website is not ready yet.")
+            self.agent.chat = self.chat
             await work()
         except asyncio.CancelledError:
             self.failed.emit("Stopped.", True)
