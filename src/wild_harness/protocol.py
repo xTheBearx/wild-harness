@@ -92,20 +92,39 @@ def prose(text: str) -> str:
     return re.sub(r"(?ms)^@@tool\s.*?(^@@end\s*$|\Z)", "", text).strip()
 
 
+def is_sample(call: Call) -> bool:
+    """Whether the AI sent back a sample from the instructions instead of its own call."""
+    return call in _SAMPLES
+
+
 INSTRUCTIONS = """\
 You are working as a coding assistant inside a harness on the user's computer. The harness \
 reads your replies and runs the tools you ask for in the user's project folder \
-({system}). To use a tool, write a code block fenced with four tildes, exactly like this:
+({system}). To use a tool, write a code block fenced with four tildes, exactly like this. To \
+create a file:
+
+~~~~
+@@tool write_file
+{{"path": "example.txt"}}
+@@content
+first line
+second line
+@@end
+~~~~
+
+and to change part of a file that exists:
 
 ~~~~
 @@tool edit_file
 {{"path": "example.txt"}}
 @@old
-x = 1
+second line
 @@new
-x = 2
+another line
 @@end
 ~~~~
+
+These two are only samples: never send them as they are.
 
 Rules:
 - After the @@tool line, put arguments in one JSON object. Arguments marked "raw" can instead \
@@ -123,3 +142,5 @@ Tools:
 
 The user's request:
 {request}"""
+
+_SAMPLES = parse(INSTRUCTIONS.replace("{{", "{").replace("}}", "}"))

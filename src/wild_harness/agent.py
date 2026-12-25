@@ -6,7 +6,7 @@ import platform
 from pathlib import Path
 
 from .mcp_client import McpTools
-from .protocol import INSTRUCTIONS, Call, parse_reply, prose
+from .protocol import INSTRUCTIONS, Call, is_sample, parse_reply, prose
 from .tools import ProjectTools, Tool, ToolError, check_args
 
 MAX_STEPS = 25
@@ -131,6 +131,11 @@ class Agent:
         try:
             if call.error:
                 raise ToolError(call.error)
+            if is_sample(call):
+                raise ToolError(
+                    "That was the sample from the instructions, so it was not run. Write a call "
+                    "for the user's request, with its real file name and text."
+                )
             if call.name in self.mcp.tools:
                 result = await self.mcp.call(call.name, call.args)
                 self.ui.activity(describe(call), result)

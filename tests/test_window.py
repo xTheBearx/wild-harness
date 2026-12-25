@@ -208,6 +208,39 @@ def test_a_tool_call_shows_where_replies_are(make, server, project, wrong):
     assert b"<b>" in (project / "a.vhd").read_bytes()
 
 
+SAMPLE = """~~~~
+@@tool edit_file
+{"path": "example.txt"}
+@@old
+second line
+@@new
+another line
+@@end
+~~~~"""
+
+
+def test_a_copied_sample_is_not_run(make, server, project):
+    w = make()
+    until(lambda: w.report.get("input") == "found")
+    create = '~~~~\n@@tool write_file\n{"path": "pi.py"}\n@@content\nprint(3.14)\n@@end\n~~~~'
+    server.replies += [SAMPLE, create, "Done."]
+    w.send("Create pi.py")
+    until(lambda: w.assistant.approval)  # only the second reply asks for anything
+    assert "sample from the instructions" in server.received[1]
+    w.assistant.allow_button.click()
+    until(lambda: "Done." in log_text(w))
+    assert (project / "pi.py").read_text() == "print(3.14)\n"
+
+
+def test_own_message_is_not_taken_for_a_reply(make, server):
+    w = make("?plain", reply="div.turn")
+    until(lambda: w.report.get("input") == "found")
+    server.replies.append("")
+    w.send("Wrap q")
+    until(lambda: not w._busy)
+    assert len(server.received) == 1  # the samples in it were not run and answered
+
+
 def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
     w = make()
     teach(w, server)

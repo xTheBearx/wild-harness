@@ -72,10 +72,10 @@ class ProjectTools:
                  self.read_file),
             Tool("search_files", "Find lines containing exact text, ignoring case.",
                  {"text": "text to find", "path?": "folder or file"}, self.search_files),
-            Tool("edit_file", "Replace text that occurs exactly once in a file.",
+            Tool("edit_file", "Change part of an existing file. The old text must occur just once.",
                  {"path": "file", "old": "raw, whole lines as they are now",
                   "new": "raw, the replacement"}, self.edit_file),
-            Tool("write_file", "Create a file or replace all of it.",
+            Tool("write_file", "Create a new file, or replace all of an existing one.",
                  {"path": "file", "content": "raw, the full text"}, self.write_file),
             Tool("run_command", "Run a shell command in the project folder.",
                  {"command": "raw, the command", "timeout?": "seconds, default 120"},
@@ -93,7 +93,9 @@ class ProjectTools:
 
     def _load(self, full: Path, rel: Path) -> str:
         if not full.is_file():
-            raise ToolError(f"No such file: {rel.as_posix()}")
+            raise ToolError(
+                f"No such file: {rel.as_posix()}. To create a new file, use write_file."
+            )
         if full.stat().st_size > MAX_FILE:
             raise ToolError(f"{rel.as_posix()} is too large.")
         try:

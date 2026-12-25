@@ -225,6 +225,13 @@ class Chat:
         finally:
             self.ui.press_send(False)
 
+    def _is_mine(self, text: str) -> bool:
+        def letters(t: str) -> str:
+            return "".join(c for c in t if c.isalnum())
+
+        start = letters(self._message)[:200]
+        return len(start) >= 80 and letters(text).startswith(start)
+
     async def _missed(self) -> Reply | None:
         """Tool calls after the last message that the known reply selector did not catch."""
         try:
@@ -315,6 +322,11 @@ class Chat:
                         continue
                     if "@@tool" not in data["text"] and (missed := await self._missed()):
                         return missed
+                    if self._is_mine(data["text"]):
+                        raise BrowserError(
+                            "The place set for replies holds your own message. On the Browser "
+                            "tab, press Pick for the reply text. Then read the latest reply."
+                        )
                     self._waiting = False
                     return Reply(**data)
             elif idle > self.site.stable_seconds and time.monotonic() - looked > 3:

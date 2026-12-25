@@ -7,7 +7,7 @@ import pytest
 from conftest import FakeUI
 
 from wild_harness.mcp_client import McpTools
-from wild_harness.protocol import incomplete, parse, parse_reply, prose
+from wild_harness.protocol import INSTRUCTIONS, incomplete, is_sample, parse, parse_reply, prose
 from wild_harness.sites import Site, SiteError, load_site, site_names
 from wild_harness.tools import ProjectTools, ToolError, check_args
 from wild_harness.ui import clean
@@ -161,3 +161,13 @@ async def test_mcp_calls_and_a_broken_server(tmp_path, monkeypatch):
         with pytest.raises(ToolError, match="declined"):
             await mcp.call("mcp:demo:add", {"a": 1, "b": 1})
     assert "broken is unavailable" in ui.output and "NOT_SET_ANYWHERE" in ui.output
+
+
+def test_samples_in_the_instructions_are_recognised():
+    text = INSTRUCTIONS.format(system="Linux", tools="", request="hi")
+    calls = parse(text)
+    assert [c.name for c in calls] == ["write_file", "edit_file"]
+    assert all(is_sample(c) and not c.error for c in calls)
+    assert not is_sample(
+        parse('@@tool write_file\n{"path": "example.txt"}\n@@content\nx\n@@end')[0]
+    )
