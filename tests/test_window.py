@@ -182,6 +182,32 @@ def test_a_page_that_formats_messages_and_starts_slowly(make, server, project):
     assert b"<b>" in (project / "a.vhd").read_bytes()
 
 
+def test_code_that_is_out_of_view_is_read(make, server, project):
+    w = make("?lazy")
+    until(lambda: w.report.get("input") == "found")
+    server.replies += [EDIT, "All done."]
+    w.send("Wrap q")
+    until(lambda: w.assistant.approval)
+    w.assistant.allow_button.click()
+    until(lambda: "All done." in log_text(w))
+    assert "Fake said" not in log_text(w)
+    assert b"<b>" in (project / "a.vhd").read_bytes()
+
+
+@pytest.mark.parametrize("wrong", ["#nothing", "title"])
+def test_a_tool_call_shows_where_replies_are(make, server, project, wrong):
+    # The saved place for replies is wrong: it matches a heading, or nothing at all.
+    w = make("?plain", reply=wrong)
+    until(lambda: w.report.get("input") == "found")
+    server.replies += [EDIT, "Use @@tool lines, ending in @@end."]
+    w.send("Wrap q")
+    until(lambda: w.assistant.approval, 15)
+    assert load_site("fake").reply == "div.from-it"
+    w.assistant.allow_button.click()
+    until(lambda: "Use @@tool lines" in log_text(w) and not w._busy)
+    assert b"<b>" in (project / "a.vhd").read_bytes()
+
+
 def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
     w = make()
     teach(w, server)

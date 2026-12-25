@@ -66,7 +66,8 @@ which parts were found:
 
 1. The message box is usually found at once. That is enough to send a first request.
 2. Many sites show their send button only after something is typed; it is found then.
-3. The reply text is found when the AI answers the first message.
+3. The reply text is found when the AI answers the first message. A tool call in the answer
+   also shows where replies are, even if an earlier guess was wrong.
 4. If a part is missing or wrong, press **Pick** and click it on the page. For the reply text you
    click the latest reply, then your own latest message, so the two can be told apart.
 

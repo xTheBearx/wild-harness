@@ -225,8 +225,28 @@ class Chat:
         finally:
             self.ui.press_send(False)
 
-    async def _learn_reply(self) -> None:
-        """Find out where replies appear, by watching what follows the message just sent."""
+    async def _missed(self) -> Reply | None:
+        """Tool calls after the last message that the known reply selector did not catch."""
+        try:
+            now = await self._call("learn", self._selectors, self._message)
+        except PageBusy:
+            return None
+        if not now.get("calls"):
+            return None
+        if now["selector"] and now["selector"] != self.site.reply:
+            self.site.reply = now["selector"]
+            self.ui.found()
+        return self._take(now)
+
+    def _take(self, now: dict) -> Reply:
+        self._waiting = False
+        return Reply(now["text"] or "\n".join(now["calls"]), now["calls"])
+
+    async def _learn_reply(self) -> Reply | None:
+        """Find out where replies appear, by watching what follows the message just sent.
+
+        Returns the reply itself if it was found by its tool calls and nothing else.
+        """
         last, since = None, time.monotonic()
         while not self.site.reply:  # the regular survey may recognise it first
             await asyncio.sleep(0.3)
@@ -249,6 +269,8 @@ class Chat:
             if now["selector"] and idle >= wait:
                 self.site.reply = now["selector"]
                 self.ui.found()
+            elif now.get("calls") and idle >= wait:
+                return self._take(now)
             elif (now["text"] and idle >= wait * 3) or (
                 idle > self.site.reply_timeout and (now["sent"] or self.site.submit == "auto")
             ):
@@ -256,12 +278,13 @@ class Chat:
                     "The reply could not be found on the page. On the Browser tab, press Pick for "
                     "the reply text. Then read the latest reply."
                 )
+        return None
 
     async def _wait_reply(self) -> Reply:
-        if not self.site.reply:
-            await self._learn_reply()
+        if not self.site.reply and (reply := await self._learn_reply()):
+            return reply
         last = self._baseline
-        since = time.monotonic()
+        since = looked = time.monotonic()
         started = False
         while True:
             await asyncio.sleep(0.3)
@@ -290,9 +313,16 @@ class Chat:
                         data = await self._call("read", self._selectors)
                     except PageBusy:
                         continue
+                    if "@@tool" not in data["text"] and (missed := await self._missed()):
+                        return missed
                     self._waiting = False
                     return Reply(**data)
-            elif idle > self.site.reply_timeout and (started or self.site.submit == "auto"):
+            elif idle > self.site.stable_seconds and time.monotonic() - looked > 3:
+                # Nothing where replies should be. A tool call elsewhere shows where they are.
+                looked = time.monotonic()
+                if missed := await self._missed():
+                    return missed
+            if idle > self.site.reply_timeout and (started or self.site.submit == "auto"):
                 raise BrowserError("No reply arrived. Check the Browser tab.")
 
     def accept_current(self) -> None:

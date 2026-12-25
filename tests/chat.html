@@ -30,6 +30,9 @@ function hint() {
 hint();
 const bar = (text) => { // a code header or a line of counts, which are not part of the reply
   const d = document.createElement("div"); d.innerHTML = `<span>${text}</span><button type="button">\u29c9</button>`; return d; };
+// ?lazy: like duck.ai. Each reply has a hidden heading, and its code is far down the page and
+// not drawn until it is scrolled into view.
+const lazy = q.has("lazy");
 const log = document.getElementById("log"), stop = document.getElementById("stop");
 function turn(who) { const d = document.createElement("div"); d.className = "turn " + (who === "user" ? "from-me" : "from-it");
   if (!q.has("plain")) d.dataset.role = who;
@@ -38,7 +41,13 @@ function render(el, text) { el.replaceChildren(...text.split(/^~~~~$\n?/m).map((
   const n = document.createElement(i % 2 ? "pre" : "p"); n.textContent = t;
   if (!formatted || !(i % 2)) return n;
   const w = document.createElement("div"); w.append(bar("TEXT"), n); return w; }));
-  if (formatted) el.append(bar("30 tokens")); }
+  if (formatted) el.append(bar("30 tokens"));
+  if (lazy) {
+    el.querySelectorAll("pre").forEach((p) => { p.style = "content-visibility:auto;contain-intrinsic-size:auto 200px"; });
+    const h = document.createElement("h3"), gap = document.createElement("div"); h.textContent = "Fake said";
+    h.style = "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;white-space:nowrap"; gap.style.height = "5000px";
+    el.prepend(h, gap);
+  } }
 document.getElementById("f").onsubmit = async (ev) => {
   ev.preventDefault(); const text = "value" in box ? box.value : box.innerText;
   if ("value" in box) box.value = ""; else box.textContent = "";

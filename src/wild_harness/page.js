@@ -14,6 +14,17 @@ window.__wh ??= (() => {
   }
   const first = (selector) => all(selector).find(visible);
 
+  // Some pages leave parts that are scrolled out of view undrawn, and the browser then gives
+  // no text for them. This has them drawn, and returns the text.
+  function textOf(e) {
+    for (let n = e; n; n = parent(n)) unhide(n);
+    e.querySelectorAll("*").forEach(unhide);
+    return e.innerText ?? "";
+  }
+  function unhide(e) {
+    if (getComputedStyle(e).contentVisibility === "auto") e.style.setProperty("content-visibility", "visible", "important");
+  }
+
   // --- selectors ---------------------------------------------------------------------
   const quote = (v) => '"' + v.replace(/["\\]/g, "\\$&") + '"';
   // Values with long digit runs or colons are usually generated and change on every visit.
@@ -134,7 +145,7 @@ window.__wh ??= (() => {
       busy: s.busy ? all(s.busy).some((e) => visible(e) && enabled(e)) : writing(first(s.input)),
       blocked: all(s.blocked).some(visible),
       count: found.length,
-      text: last ? last.innerText : "",
+      text: last ? said(last) : "",
     };
   }
 
@@ -142,8 +153,28 @@ window.__wh ??= (() => {
   // yet: the longest text that follows the message inside the conversation.
   // Pages may format the message (Markdown), so only the letters and digits of its start count.
   const squash = (t) => (t ?? "").replace(/[^\p{L}\p{N}]+/gu, "");
+
+  // Complete tool calls on the page that are not part of the message just sent (its
+  // instructions hold an example).
+  function toolCalls(sent, box) {
+    const found = new Map();
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, (n) => (n.data.includes("@@") ? 1 : 3));
+    while (walker.nextNode()) {
+      let at = walker.currentNode.parentElement;
+      if (at.closest("script, style, textarea") || layer?.contains(at) || box?.contains(at)) continue;
+      at = at.closest("pre") ?? at;
+      const WHOLE = /^@@tool[ \t\u00a0]+\S+[^]*?^@@end\s*$/m;
+      for (let i = 0; i < 4 && !WHOLE.test(at.innerText) && at.parentElement && at.parentElement !== document.body && !(box && at.parentElement.contains(box)); i++) at = at.parentElement;
+      const call = at.innerText.match(WHOLE);
+      if (call && !sent.includes(squash(call[0]))) found.set(at, {at, text: at.innerText});
+    }
+    return [...found.values()].filter((c) => ![...found.keys()].some((e) => e !== c.at && c.at.contains(e)));
+  }
+  let before = null; // the calls already on the page when the last message was typed
+
   function learn(s, message) {
     const box = first(s.input), sent = squash(message);
+    textOf(document.body);
     const start = sent.slice(0, 80), end = sent.slice(-40);
     const has = (e, parts) => {
       if (e === box || e === layer) return false;
@@ -154,28 +185,40 @@ window.__wh ??= (() => {
     };
     // A page may shorten a long message; then its start has to do.
     const parts = [[start, end], [start]].find((p) => start && has(document.body, p));
-    if (!parts) return {sent: false, selector: "", text: ""};
+    if (!parts) {
+      // The page does not show the message in a form that can be found. A tool call that was
+      // not there before it was sent is still a sure sign of the reply.
+      const fresh = before ? toolCalls(sent, box).filter((c) => !before.has(squash(c.text))) : [];
+      return {sent: fresh.length > 0, selector: "", text: "", calls: fresh.map((c) => c.text)};
+    }
     let user = document.body;
     for (let next = user; next; next = [...user.children].findLast((e) => has(e, parts))) user = next;
     const wordy = (e) => {
       const buttons = [...e.querySelectorAll("button, [role=button]")].map((b) => squash(b.innerText)).join("");
       return visible(e) && !e.matches("button, [role=button]") && squash(e.innerText).length > buttons.length;
     };
+    const calls = toolCalls(sent, box).filter((c) => !before?.has(squash(c.text)) // never run an old call again
+      && user.compareDocumentPosition(c.at) & Node.DOCUMENT_POSITION_FOLLOWING && !user.contains(c.at));
+    const texts = calls.map((c) => c.text);
+    // With a tool call after the message, the reply is the part that holds it.
+    const fits = (e) => wordy(e) && (!calls.length || calls.some((c) => e.contains(c.at)));
     let reply = null;
     for (let n = user; !reply && n.parentElement && !(box && n.parentElement.contains(box) && n.contains(box)); n = n.parentElement) {
       for (let e = n.nextElementSibling; e; e = e.nextElementSibling)
-        if (!(box && e.contains(box)) && wordy(e) && (!reply || e.innerText.length > reply.innerText.length)) reply = e;
+        if (!(box && e.contains(box)) && fits(e) && (!reply || e.innerText.length > reply.innerText.length)) reply = e;
       if (box && n.parentElement.contains(box)) break; // beyond here is the page around the chat
     }
-    if (!reply) return {sent: true, selector: "", text: ""};
+    if (!reply) return {sent: true, selector: "", text: "", calls: texts};
     const text = reply.innerText;
     for (let next = reply; next; next = [...reply.children].find((c) => squash(c.innerText) === squash(text) && !c.matches("p, pre, ul, ol, table, h1, h2, h3, h4")))
       reply = next;
-    return {sent: true, selector: replies(reply, user), text};
+    return {sent: true, selector: replies(reply, user), text, calls: texts};
   }
 
-  // The reply without the page's own small print: button rows, code headers, token counts.
+  // The reply without the page's own small print: button rows, code headers, token counts,
+  // and headings such as "Duck.ai said" that are there only for screen readers.
   function said(reply) {
+    const drawn = textOf(reply);
     const BUTTON = "button, [role=button]", TEXT = "p, pre, li, table, blockquote, h1, h2, h3, h4, h5, h6";
     const extra = [];
     const walk = (e) => {
@@ -186,7 +229,12 @@ window.__wh ??= (() => {
       }
     };
     walk(reply);
-    const full = reply.innerText;
+    let full = drawn;
+    for (const h of reply.querySelectorAll('h1, h2, h3, h4, h5, h6, [id^="heading-"]')) {
+      const line = (h.innerText ?? "").trim(), size = h.getBoundingClientRect();
+      const label = h.id.startsWith("heading-") || (size.width <= 1 && size.height <= 1);
+      if (label && line && full.trimStart().startsWith(line)) full = full.trimStart().slice(line.length);
+    }
     let text = full, from = 0;
     for (const x of extra) {
       for (let at = text.indexOf(x, from); at >= 0; at = text.indexOf(x, at + 1)) {
@@ -216,6 +264,8 @@ window.__wh ??= (() => {
     if (!box) return false;
     noteIdle(box);
     typedOnce = true;
+    textOf(document.body);
+    before = new Set(toolCalls("", box).map((c) => squash(c.text)));
     box.focus();
     if ("value" in box) {
       const proto = box.localName === "textarea" ? HTMLTextAreaElement : HTMLInputElement;
