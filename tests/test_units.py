@@ -543,3 +543,28 @@ def test_a_touched_up_answer_is_not_a_new_one():
     assert not same_answer("I'll check it.", look) and not same_answer("", look)
     assert same_answer("It prints the folder.", "Gemma 4 31B\nIt prints the folder.")
     assert not same_answer(name + "It prints the folder.", name + "It prints a name.")
+
+
+def test_debug_log_is_tidy():
+    from wild_harness.record import Log, first_sentence
+
+    log = Log()
+    log.project = "/work/secret plans"
+    log.note(
+        "x", "in /work/secret plans/a.py at https://user@host.example/chat/12?t=1, a.b@c.example"
+    )
+    log.note("x", "same")
+    log.note("x", "same", "")
+    log.note("x", "same", "words")
+    log.website("sid=" + "a1" * 20)
+    text = log.text()
+    assert "in <project>/a.py at https://" in text and "secret" not in text and "12?" not in text
+    assert "a.b@" not in text and "same  (x2)" in text and "words" not in text
+    assert "a1a1" not in text and "| words" in log.text(private=True)
+    for i in range(400):
+        log.website(f"noise {i}")
+    assert "same" in log.text() and "noise 1\n" not in log.text()
+    error = "@@old occurs 0 times in a.py; it must occur once.\nThe closest part is:\nx = 1"
+    assert first_sentence(error) == "@@old occurs 0 times in a.py;"
+    log.clear()
+    assert log.text() == ""

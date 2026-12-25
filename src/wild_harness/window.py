@@ -28,11 +28,13 @@ from shiboken6 import delete
 from .assistant import AssistantPanel, ChangesCard
 from .backend import Approval, Backend
 from .chat import LABELS
+from .debug import DebugPane
 from .dialogs import AddSite, Settings
 from .driver import Driver, ExtensionDriver, WindowDriver
 from .editor import EditorPane
 from .menus import icon
 from .paste import PasteDriver
+from .record import log
 from .sites import PLACES, Site, SiteError, home, load_site, site_names
 from .tabs import Tabs
 from .theme import Combo, Dot, app_icon, button, label, panel, row
@@ -246,6 +248,7 @@ class MainWindow(QMainWindow):
         self.tabs = Tabs()
         self.editor = EditorPane(self.tabs)
         self.browser = BrowserPane(self.tabs)
+        self.debug = DebugPane(self.known.values)
         self.assistant = AssistantPanel()
         self._build()
         self._connect()
@@ -285,6 +288,8 @@ class MainWindow(QMainWindow):
         self.editor.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.panes.addWidget(self.editor)
         self.panes.addWidget(self.browser)
+        self.debug.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.panes.addWidget(self.debug)
         left = QWidget(objectName="centre")
         column = QVBoxLayout(left)
         column.setContentsMargins(0, 0, 0, 0)
@@ -325,6 +330,7 @@ class MainWindow(QMainWindow):
         editor.changed.connect(self._show_place)
         editor.attach.connect(self.assistant.add_part)
 
+        self.debug.describe_page.connect(backend.describe_page)
         browser.sites.activated.connect(self._site_chosen)
         browser.add.clicked.connect(self.add_site)
         browser.place.activated.connect(self._move_site)
@@ -377,9 +383,9 @@ class MainWindow(QMainWindow):
     # --- tabs -------------------------------------------------------------------------
 
     def _chosen(self, page: QWidget) -> None:
-        chat = page in self.browser.pages()
-        self.panes.setCurrentWidget(self.browser if chat else self.editor)
-        self.editor.bar.menus.setEnabled(not chat)  # so Alt+F does not reach it
+        chat, code = page in self.browser.pages(), page in self.editor.pages()
+        self.panes.setCurrentWidget(self.browser if chat else self.editor if code else self.debug)
+        self.editor.bar.menus.setEnabled(code)  # so Alt+F does not reach it
         if chat:
             self._use_chat(page)
         self._show_place()
@@ -400,6 +406,20 @@ class MainWindow(QMainWindow):
                 f"Browser window: {name}", lambda name=name: self.add_browser(name)
             )
             action.setEnabled(not self._busy)
+        self.kinds.addSeparator()
+        self.kinds.addAction("Debug log", self.show_debug)
+
+    def show_debug(self) -> None:
+        if self.debug not in self.tabs.pages():
+            self.tabs.add(self.debug, "Debug log", self._close_debug)
+            self.debug.start()
+        self.tabs.choose(self.debug)
+
+    def _close_debug(self, _page: QWidget) -> None:
+        self.debug.stop()
+        if self.tabs.page() is self.debug:
+            self.tabs.choose(self.tabs.latest(p for p in self.tabs.pages() if p is not self.debug))
+        self.tabs.remove(self.debug)
 
     def _say(self, text: str, color: str = "accent") -> None:
         self.status.setText(text)
@@ -407,7 +427,7 @@ class MainWindow(QMainWindow):
 
     def _show_place(self) -> None:
         editor = self.editor.current()
-        if self.panes.currentWidget() is self.browser or not editor:
+        if self.panes.currentWidget() is not self.editor or not editor:
             self.place.setText("")
             return
         cursor = editor.textCursor()
@@ -451,6 +471,7 @@ class MainWindow(QMainWindow):
         self.project = folder.resolve()
         text = str(self.project)
         self.saved.setValue("projects", [text, *(p for p in self.recent() if p != text)][:10])
+        log.project = text
         self.editor.set_project(self.project)
         self.backend.set_project(self.project)
         self._fill_projects()

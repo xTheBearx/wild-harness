@@ -29,7 +29,10 @@ def show_crash(kind, value, trace) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QMessageBox
 
+    from .record import note
+
     traceback.print_exception(kind, value, trace)
+    note("error", "".join(traceback.format_tb(trace)) + kind.__name__, str(value))
     box = QMessageBox(QMessageBox.Icon.Critical, "Wild Harness", f"{kind.__name__}: {value}")
     box.setTextFormat(Qt.TextFormat.PlainText)
     box.setDetailedText("".join(traceback.format_exception(kind, value, trace)))

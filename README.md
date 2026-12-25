@@ -226,6 +226,18 @@ the file list for a new file or folder.
 
 Line endings and encoding are kept as they were.
 
+## When a website does not work
+
+**+** and then **Debug log** opens a tab that shows what the program did and what it found on the
+page: which parts it knows, how the message was entered, when the reply came, which tools ran, and
+what the website wrote in its console. After a problem, or when you press **Describe page now**, it
+also shows how the page is built around the message box and the reply.
+
+**Copy** takes it all, to paste into a bug report. Your messages, the replies, code and file names
+are left out unless you tick **Include messages, replies and code**. The names of your websites and
+MCP tools are in it, and a website can write anything in its console, so look it through first.
+The log is kept in memory only, and is gone when you close the program.
+
 ## Limits
 
 - Small chat models sometimes get the tool format wrong. The harness reports the mistake so

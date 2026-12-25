@@ -7,6 +7,7 @@ import threading
 
 from PySide6.QtCore import QDateTime, QObject, Qt, QUrl, Signal
 from PySide6.QtWebEngineCore import (
+    QWebEngineLoadingInfo,
     QWebEnginePage,
     QWebEngineProfile,
     QWebEngineScript,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import QDialog, QInputDialog, QLineEdit, QMessageBox, QVB
 from shiboken6 import delete
 
 from .driver import Driver, PageBusy, TabClosed, script, unpack
+from .record import log
 from .sites import home
 
 WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value  # apart from the page's own scripts
@@ -58,6 +60,20 @@ class Page(QWebEnginePage):
         self.view = view
         self.selectClientCertificate.connect(self._certificate)
         self.webAuthUxRequested.connect(self._security_key)
+        self.loadingChanged.connect(self._loading)
+        self.renderProcessTerminated.connect(
+            lambda how, code: log.note("load", f"the page's process ended: {how.name}, {code}")
+        )
+
+    def javaScriptConsoleMessage(self, level, message: str, line: int, source: str) -> None:
+        log.website(f"{level.name.removesuffix('MessageLevel')}: {message}")
+        super().javaScriptConsoleMessage(level, message, line, source)
+
+    def _loading(self, info) -> None:
+        if info.status() != QWebEngineLoadingInfo.LoadStatus.LoadStartedStatus:
+            name = info.status().name.removeprefix("Load").removesuffix("Status").lower()
+            code = f", {info.errorCode()} {info.errorString()}".rstrip()
+            log.note("load", f"{info.url().host() or 'an empty page'}: {name}{code}")
 
     def createWindow(self, _kind) -> QWebEnginePage:
         """Sign-in pages often open a second window; show it as a dialog."""
@@ -84,6 +100,9 @@ class Page(QWebEnginePage):
         )
         name, ok = QInputDialog.getItem(
             self.view, "Sign in with a certificate", text, list(choices), 0, False
+        )
+        log.note(
+            "sign-in", f"{len(choices)} certificates offered, {'one' if ok else 'none'} chosen"
         )
         if ok and name:
             selection.select(choices[name])

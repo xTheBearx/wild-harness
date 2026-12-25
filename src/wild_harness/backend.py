@@ -9,6 +9,7 @@ import asyncio
 import copy
 import itertools
 import threading
+import traceback
 from collections.abc import Coroutine
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from .driver import (
 )
 from .mcp_client import McpTools
 from .paste import PasteChat, PasteDriver
+from .record import first_sentence, note
 from .sites import Site, home
 from .tools import Change, ToolError
 
@@ -91,11 +93,16 @@ class Backend(QObject):
         try:
             await work
         except (BrowserError, ToolError) as e:
-            self.failed.emit(str(e), False)
+            self._fail(str(e))
         except PageBusy:
-            self.failed.emit("The page is still loading. Try again in a moment.", False)
+            self._fail("The page is still loading. Try again in a moment.")
         except Exception as e:  # nothing may fail silently in a background thread
-            self.failed.emit(f"Unexpected problem: {type(e).__name__}: {e}", False)
+            note("error", "".join(traceback.format_tb(e.__traceback__)) + type(e).__name__)
+            self._fail(f"Unexpected problem: {type(e).__name__}: {e}")
+
+    def _fail(self, text: str, can_read: bool = False) -> None:
+        note("error", first_sentence(text), text)
+        self.failed.emit(text, can_read)
 
     # --- called from the window -------------------------------------------------------
 
@@ -195,6 +202,9 @@ class Backend(QObject):
     def detect_again(self) -> None:
         self._submit(self._survey(redo=True))
 
+    def describe_page(self) -> None:
+        self._submit(self._describe_page("asked for by the user"))
+
     def set_outlines(self, on: bool) -> None:
         self.show_outlines = on
 
@@ -216,9 +226,10 @@ class Backend(QObject):
         self.did.emit(text, result, ok)
 
     def error(self, text: str) -> None:
-        self.failed.emit(text, False)
+        self._fail(text)
 
     def hint(self, text: str) -> None:
+        note("status", text)
         self.hinted.emit(text)
 
     def press_send(self, wanted: bool) -> None:
@@ -243,8 +254,11 @@ class Backend(QObject):
         future = self.loop.create_future()
         self._pending, self._pending_key = (approval.id, future), always_key
         self.asked.emit(approval)
+        note("approval", "asked", f"{title}\n{detail}")
         try:
-            return await future
+            refusal = await future
+            note("approval", "declined" if refusal else "allowed", refusal or "")
+            return refusal
         finally:
             self._pending = None
             self.answered.emit()
@@ -266,6 +280,7 @@ class Backend(QObject):
             self.mcp = await ready
             count = self.mcp.connected
             self.servers.emit(f"MCP: {count} server{'' if count == 1 else 's'}")
+            note("start", f"project opened, {count} MCP servers with {len(self.mcp.tools)} tools")
             self._always.clear()
             self.agent = Agent(self.chat, self.mcp, project, self)
 
@@ -301,6 +316,7 @@ class Backend(QObject):
                 self._chats[driver] = kind(site, driver, self)
             self.chat = self._chats[driver]
             self.chat.site = site  # another tab may have learned more about it
+            self.chat.note(f"now in use, open in {site.open_in}")
             await self._watch_chat()
 
     async def _forget(self, driver: Driver) -> None:
@@ -336,7 +352,7 @@ class Backend(QObject):
             except TabClosed:
                 return
             except BrowserError as e:
-                self.failed.emit(str(e), False)
+                self._fail(str(e))
                 self.surveyed.emit(chat.driver, {"closed": True})
                 return
             await asyncio.sleep(1)
@@ -356,6 +372,7 @@ class Backend(QObject):
             return
         self._turn = asyncio.current_task()
         self.working.emit(True)
+        problem = ""
         try:
             async with self._lock:  # a change of tab, site or project comes first
                 pass
@@ -364,14 +381,32 @@ class Backend(QObject):
             self.agent.chat = self.chat
             await work()
         except asyncio.CancelledError:
-            self.failed.emit("Stopped.", True)
+            problem = "after Stop"
+            self._fail("Stopped.", True)
         except BrowserError as e:
-            self.failed.emit(str(e), True)
+            problem = "after the problem"
+            self._fail(str(e), True)
+        except ToolError:
+            problem = "after the problem"
+            raise
         finally:
             self._turn = None
+            note("turn", "over")
+            if problem:
+                self._submit(self._describe_page(problem))
             if self.agent and (changes := self.agent.files.take_changes()):
                 self.changed.emit(changes)
             self.working.emit(False)
+
+    async def _describe_page(self, why: str) -> None:
+        """Put in the debug log how the page is built."""
+        if not (chat := self.chat):
+            return
+        try:
+            text = await asyncio.wait_for(chat.sketch(), 8)
+        except (BrowserError, PageBusy, TimeoutError) as e:
+            text = f"not possible: {type(e).__name__}"
+        note("page", f"{chat.site.name}, {why}: {text}")
 
     async def _start_pick(self, part: str) -> None:
         if self._pick or not self.chat:
@@ -381,6 +416,7 @@ class Backend(QObject):
         try:
             await self.chat.driver.show()
             if await self.chat.pick(part):
+                self.chat.note(f"the user picked {part}: {getattr(self.chat.site, part)}")
                 self.site_changed.emit(copy.deepcopy(self.chat.site))
         except asyncio.CancelledError:
             pass

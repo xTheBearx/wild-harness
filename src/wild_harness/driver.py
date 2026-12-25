@@ -20,6 +20,7 @@ from urllib.parse import quote, urlsplit
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
+from .record import log
 from .sites import Site, home
 
 APPROVAL_TIME = 180_000  # milliseconds the user has to approve the extension's connection
@@ -204,6 +205,7 @@ class WindowDriver(Driver):
                 pass  # the browser shows what went wrong
 
         self._tab = page
+        page.on("console", lambda m: log.website(f"{m.type}: {m.text}"))
         task = asyncio.create_task(load())
         self._loading.add(task)
         task.add_done_callback(self._loading.discard)

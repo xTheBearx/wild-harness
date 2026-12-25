@@ -22,6 +22,7 @@ from .protocol import (
     promises,
     prose,
 )
+from .record import first_sentence, note
 from .tools import ProjectTools, Tool, ToolError, check_args, is_secret, numbered, pick_lines
 
 MAX_STEPS = 25
@@ -239,6 +240,8 @@ class Agent:
         while True:
             reply = reply or await self.chat.wait_reply()
             calls = parse_reply(reply.text, reply.blocks)
+            asked_for = ", ".join(c.name[:60] + " (unreadable)" * bool(c.error) for c in calls)
+            note("turn", f"step {step + 1}: the reply asks for {asked_for or 'no tool'}")
             if reply.other:
                 found = "Found another answer on the page"
                 if calls:  # the results have to go to the AI that asked for them
@@ -247,6 +250,8 @@ class Agent:
             if shown := prose(reply.text):
                 self.ui.say(shown)
             stuck = not calls and (not shown or promises(shown))
+            if stuck:
+                note("turn", "the AI only promised to act" if shown else "the answer is empty")
             if stuck and may_ask:
                 what = "only said what it will do" if shown else "gave an empty answer"
                 self.ui.activity(f"It {what}, so it is asked to do it now", GO_ON)
@@ -302,6 +307,7 @@ class Agent:
                 )
             if call.name in self.mcp.tools:
                 result = await self.mcp.call(call.name, call.args)
+                note("tool", f"MCP {call.name}: {len(result)} characters")
                 self.ui.activity(describe(call), result)
                 return result
             tool = self.tools.get(call.name)
@@ -309,8 +315,20 @@ class Agent:
                 raise ToolError(f"No tool named {call.name}. Tools: {', '.join(self.tools)}")
             check_args(tool, call.args)
             result = await tool.run(**call.args)
+            note("tool", f"{call.name}: {len(result)} characters", f"{call.args}")
             self.ui.activity(describe(call), result)
             return result
         except (ToolError, OSError) as e:
+            self._note_failure(call, e)
             self.ui.activity(describe(call), str(e), ok=False)
             return f"Error: {e}"
+
+    def _note_failure(self, call: Call, e: Exception) -> None:
+        if call.name in self.mcp.tools or not isinstance(e, ToolError):
+            why = type(e).__name__  # not the program's own words
+        else:
+            why = first_sentence(str(e))
+            for key, value in call.args.items():
+                if isinstance(value, str) and value.strip():
+                    why = why.replace(value, f"<{key}>")
+        note("tool", f"{call.name[:60]} failed: {why}", f"{e}\n{call.args}")

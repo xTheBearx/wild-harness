@@ -364,10 +364,11 @@ def test_each_browser_tab_has_its_own_website(make, server):
          reply='[data-role="assistant"]').save()  # fmt: skip
     w._list_kinds()
     assert [a.text() for a in w.kinds.actions() if a.text()] == [
-        "Code window", "Browser window: duck", "Browser window: fake", "Browser window: other"
+        "Code window", "Browser window: duck", "Browser window: fake", "Browser window: other",
+        "Debug log",
     ]  # fmt: skip
     first = w.browser.web
-    w.kinds.actions()[-1].trigger()
+    next(a for a in w.kinds.actions() if a.text().endswith("other")).trigger()
     second = w.tabs.page()
     assert w.browser.pages() == [first, second] and w.browser.sites.currentText() == "other"
     assert w.site.name == w.assistant.website.text() == "other"
@@ -456,6 +457,62 @@ def test_broken_website_file_does_not_stop_the_window(app, project, make):
         assert again.site.name == "duck" and "fake.toml" in log_text(again)
     finally:
         again.close()
+
+
+def test_debug_log_tells_what_happened_without_the_words(make, server, project):
+    from wild_harness.record import log
+
+    log.clear()
+    (project / "a.vhd").write_text("  q <= d;\n")
+    w = make()
+    teach(w, server)
+    log.clear()
+    server.replies += [EDIT, "All done, the secret word is swordfish."]
+    js(
+        w,
+        "console.warn('page says hello', 'https://x.example/a?k=1', 'abcdefghij0123456789klmn')",
+    )
+    w.send("Please hide the marmalade")
+    until(lambda: w.assistant.approval)
+    w.assistant.allow.emit(w.assistant.approval)
+    until(lambda: "swordfish" in log_text(w) and not w._busy)
+    w.show_debug()
+    w.show_debug()
+    assert names(w).count("Debug log") == 1 and w.tabs.page() is w.debug
+    assert w.panes.currentWidget() is w.debug and not w.editor.bar.menus.isEnabled()
+    w.debug.describe_page.emit()
+    until(lambda: "asked for by the user" in w.debug.view.toPlainText())
+    text = w.debug.view.toPlainText()
+    for part in ("Wild Harness 0.", "Website fake", "entered by value", "as it should", "read_file",
+                 "edit_file: ", "approval asked", "approval allowed", "turn     over", "Last reply",
+                 "Message box, in ", "Warning: page says hello https://x.example/..."):  # fmt: skip
+        assert part in text, part
+    for secret in ("marmalade", "swordfish", "q <= ", str(project), str(Path.home())):
+        assert secret not in text, secret
+    w.debug.words.setChecked(True)
+    text = w.debug.view.toPlainText()
+    assert "marmalade" in text and "swordfish" in text and str(project) not in text.split("| ")[0]
+    w.debug.words.setChecked(False)
+    w.debug.copy.click()
+    copied = QApplication.clipboard().text()
+    assert "entered by value" in copied and "marmalade" not in copied
+    w.tabs.closer(w.debug).click()
+    assert w.debug not in w.tabs.pages() and w.tabs.page() in w.editor.pages()
+
+
+def test_debug_log_describes_the_page_after_a_problem(make, server):
+    from wild_harness.record import log
+
+    w = make(reply_timeout=1)
+    teach(w, server)
+    log.clear()
+    js(w, "f.onsubmit = () => false")
+    w.send("anyone there")
+    until(lambda: "No reply arrived" in log_text(w))
+    until(lambda: "after the problem" in log.text())
+    text = log.text()
+    assert "error    No reply arrived." in text and "Message box, in " in text
+    assert "anyone there" not in text and "anyone there" in log.text(private=True)
 
 
 def test_launch_message_and_icon(app):

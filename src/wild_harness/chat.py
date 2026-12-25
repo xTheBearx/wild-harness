@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from .driver import BrowserError, Driver, PageBusy
 from .protocol import OWN_TEXT, incomplete, parse
+from .record import note
 from .sites import BUILTIN, Site
 from .tools import Change
 
@@ -52,6 +53,7 @@ class Chat:
         self.introduced = False  # the AI has been given its instructions in this chat
         self.shown: dict[str, str] = {}  # attached files, as the AI last got them whole
         self.switched: list[Change] = []  # undone or made again since the last request
+        self._noted: dict[str, object] = {}  # what the debug log says of the page by now
 
     @property
     def _selectors(self) -> dict:
@@ -67,9 +69,42 @@ class Chat:
     async def _state(self) -> dict | None:
         """What the page shows now, or None while it is loading or on another site."""
         try:
-            return await self._call("state", self._selectors) if await self._on_site() else None
+            state = await self._call("state", self._selectors) if await self._on_site() else None
         except PageBusy:
-            return None
+            state = None
+        self._note_state(state)
+        return state
+
+    # --- the debug log ----------------------------------------------------------------
+
+    def note(self, text: str, private: str = "") -> None:
+        note("chat", f"{self.site.name}: {text}", private)
+
+    def _note_change(self, about: str, now: object, text: str) -> None:
+        if self._noted.get(about) != now:
+            self._noted[about] = now
+            self.note(text)
+
+    def _note_state(self, state: dict | None) -> None:
+        if state is None:
+            self._note_change("page", None, "the page is loading or on another site")
+            return
+        on = [k for k in ("input", "send", "sendable", "busy", "blocked", "empty") if state.get(k)]
+        signs = state.get("signs", [])
+        self._note_change(
+            "page",
+            (state["count"], bool(state["text"]), on, signs),
+            f"page has {', '.join(on) or 'nothing'}; {state['count']} replies, the last with "
+            f"{len(state['text'])} characters" + (f"; signs of writing: {signs}" if signs else ""),
+        )
+
+    async def sketch(self) -> str:
+        """How the page is built, without its text."""
+        frames = [f for f in await self.driver.frames() if f != self.site.frame]
+        text = await self._call("sketch", self._selectors, self._message)
+        host = urlsplit(await self.driver.url()).hostname
+        where = f"on {host}" + (f", in the frame {self.site.frame}" if self.site.frame else "")
+        return f"{where}{f', other frames: {frames}' if frames else ''}\n{text}"
 
     # --- finding the parts ------------------------------------------------------------
 
@@ -93,6 +128,11 @@ class Chat:
                 report[part] = "found" if state[part] else "hidden"
         if self.site.reply:
             report["reply"] = "found" if state["count"] else "waiting"
+        for part, name in LABELS.items():
+            place = getattr(self.site, part)
+            self._note_change(
+                part, (report[part], place), f"{name} {report[part]}: {place or 'no place known'}"
+            )
         return report
 
     async def _detect(self, redo: bool) -> bool:
@@ -234,6 +274,7 @@ class Chat:
         if self.site.submit == "auto" and delay > 0:
             await asyncio.sleep(delay)
         self._baseline = (state["count"], state["text"])
+        self.note(f"typing {len(text)} characters in {text.count(chr(10)) + 1} lines", text)
         try:
             typed = await self._fill(text)
         except PageBusy:
@@ -275,7 +316,13 @@ class Chat:
             await asyncio.sleep(0.2)
             typed = await self._call("typed", page)
             there = [x.strip() for x in typed.split("\n") if x.strip()]
-            if there == lines or len(ways) == 2:
+            good = there == lines
+            self.note(
+                f"entered by {how}: the box holds {len(typed)} characters, "
+                + ("as it should" if good else f"in {len(there)} lines for {len(lines)}"),
+                "" if good else typed,
+            )
+            if good or len(ways) == 2:
                 return typed
 
     async def _press_send(self) -> None:
@@ -287,6 +334,7 @@ class Chat:
                         await asyncio.sleep(0.2)
                         continue
                 if await self._call("send", self._selectors, self.site.hosts):
+                    self.note(f"pressed {self.site.send or 'Enter'} at try {attempt + 1}")
                     return
             except PageBusy:
                 pass
@@ -310,9 +358,15 @@ class Chat:
         return state
 
     async def wait_reply(self) -> Reply:
+        started = time.monotonic()
         try:
             reply = await self._wait_reply()
             reply.other = await self._unsent()
+            self.note(
+                f"reply of {len(reply.text)} characters and {len(reply.blocks)} code blocks after "
+                f"{time.monotonic() - started:.0f} s" + (", not to the message" * reply.other),
+                "\n--- code block ---\n".join([reply.text, *reply.blocks]),
+            )
             return reply
         finally:
             self.ui.press_send(False)
@@ -356,6 +410,7 @@ class Chat:
                 continue
             state = await self._call("state", self._selectors | {"reply": place})
             if state["count"] and not self._is_mine(state["text"]):
+                self.note(f"replies are in {place}, as {self.site.reply} holds the user's message")
                 self.site.reply = place
                 self.ui.found()
                 # Don't take a reply to an earlier message for the answer.
@@ -381,6 +436,7 @@ class Chat:
         return self._take(now)
 
     def _take(self, now: dict) -> Reply:
+        self.note(f"reply found by its {len(now['calls'])} tool calls")
         self._waiting = False
         return Reply(now["text"] or "\n".join(now["calls"]), now["calls"])
 
@@ -473,6 +529,7 @@ class Chat:
                                 "tab, press Pick for the reply text. Then read the latest reply."
                             )
                         if not found:
+                            self.note("the place for replies holds the user's message")
                             self.site.reply = ""  # learn it as on a new website
                         return await self._wait_reply(again=True)
                     if "@@tool" not in data["text"] and (missed := await self._missed()):

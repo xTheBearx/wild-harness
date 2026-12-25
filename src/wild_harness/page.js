@@ -121,15 +121,16 @@ window.__wh ??= (() => {
     const drawn = [...box.querySelectorAll('[contenteditable=false], [class*="placeholder"]')].map((e) => (e.innerText ?? "").trim());
     return [...hints, ...drawn].includes(text) ? "" : text;
   }
-  function near(box) { // the buttons around the message box
+  function around(box) { // the message box with its buttons
     let area = box.closest("form") ?? box;
     if (area === box)
       for (let next = parent(box); next && next !== document.body; next = parent(next)) {
         if (next.getBoundingClientRect().height > Math.max(300, innerHeight / 2)) break; // the page, not the box's frame
         area = next;
       }
-    return [...area.querySelectorAll("button, [role=button]")].filter((b) => visible(b) && enabled(b));
+    return area;
   }
+  const near = (box) => [...around(box).querySelectorAll("button, [role=button]")].filter((b) => visible(b) && enabled(b));
   // Which buttons are usable while the box is empty. One that joins them once there is text
   // is the send button, even if nothing about it says so.
   // Once the harness has typed, only typing again updates this, so the stop button shown
@@ -201,6 +202,7 @@ window.__wh ??= (() => {
       sendable: s.send ? all(s.send).some((e) => visible(e) && enabled(e)) : true,
       busy: s.busy ? all(s.busy).some((e) => visible(e) && enabled(e)) : writing(boxAt(s.input)),
       writing: signs().length > 0,
+      signs: signs().map((f) => f.sign.split(/\s+/).slice(0, 2).join(" ")),
       blocked: all(s.blocked).some(visible),
       count: found.length,
       text,
@@ -432,6 +434,68 @@ window.__wh ??= (() => {
     return true;
   }
 
+  // --- the debug log -----------------------------------------------------------------
+  // How the page is built around the message box and the last reply. It holds none of the chat's
+  // text, only how long each text is, but does hold the words on short buttons.
+  const PLAIN = /^[\w.:-]{1,40}$/, CONTROL = `button, [role=button], ${FIELD}`;
+  function name(e) {
+    let out = e.localName + (PLAIN.test(e.id) ? "#" + e.id : "");
+    out += [...e.classList].slice(0, 5).map((c) => "." + c.slice(0, 30)).join("");
+    for (const a of e.getAttributeNames()) {
+      if (!/^(role|type|name|contenteditable|disabled|placeholder|aria-|data-)/.test(a)) continue;
+      const v = e.getAttribute(a), hint = /^(placeholder|aria-label)$/.test(a) && e.matches(CONTROL) && v.length <= 40;
+      out += PLAIN.test(v) || hint ? `[${a}=${v}]` : v ? `[${a}=(${v.length})]` : `[${a}]`;
+    }
+    const own = "value" in e && e.matches(FIELD) ? e.value : [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join("").trim();
+    const words = e.matches("button, [role=button]") ? (e.innerText ?? "").trim() : "";
+    if (words && words.length <= 25) out += ` "${words.replace(/\s+/g, " ")}"`;
+    else if (own) out += ` (${own.length} characters)`;
+    return out + (visible(e) || e.querySelector("*") ? "" : " hidden");
+  }
+  const inside = (e) => [...(e.shadowRoot ?? e).children].filter((c) => c !== layer && !c.matches("svg, script, style, link, meta, template"));
+  function tree(root, room) {
+    const lines = [];
+    const walk = (e, depth) => {
+      if (lines.length >= room) return;
+      lines.push(" ".repeat(depth) + name(e));
+      let last = "", same = 0;
+      const rest = () => { if (same > 2) lines.push(" ".repeat(depth + 1) + `(${same - 2} more like it)`); };
+      for (const c of inside(e)) {
+        const like = c.localName + c.className;
+        if (like !== last) { rest(); last = like; same = 0; }
+        if (++same <= 2) walk(c, depth + 1);
+      }
+      rest();
+    };
+    walk(root, 0);
+    return lines.length >= room ? [...lines.slice(0, room), "(cut)"] : lines;
+  }
+  function path(e) {
+    const out = [];
+    for (let n = parent(e); n && n !== document.body; n = parent(n)) out.unshift(n.localName + (n.classList[0] ? "." + n.classList[0].slice(0, 30) : "") + (n.getAttribute("role") ? `[role=${n.getAttribute("role")}]` : ""));
+    return out.join(" > ");
+  }
+  function sketch(s, message) {
+    const box = boxAt(s.input), last = all(s.reply).at(-1), asked = shownAt(message), out = [];
+    const area = box && around(box);
+    const show = (title, e, room) => { if (e) out.push(`${title}, in ${path(e) || "body"}:`, ...tree(e, room).map((l) => "  " + l)); else out.push(`${title}: none`); };
+    out.push(`${all(s.reply).length} replies, ${document.querySelectorAll("iframe").length} frames, window ${innerWidth} x ${innerHeight}`);
+    show("Message box", area, 60);
+    show("Last message", asked, 12);
+    show("Last reply", last, 90);
+    // What comes between the last thing said and the message box, such as a button to go on.
+    let room = 5;
+    for (let n = last ?? asked; n && n !== document.body && !(area && n.contains(area)); n = parent(n))
+      for (let e = n.nextElementSibling; e && room > 0; e = e.nextElementSibling)
+        if (e !== layer && visible(e) && !(area && e.contains(area))) { show("After it", e, 25); room--; }
+    // Texts elsewhere, such as code in a panel next to the chat.
+    const known = [area, asked, last].filter(Boolean);
+    const others = [...document.querySelectorAll(`pre, textarea, iframe, ${EDITABLE}, [role=dialog], [role=alert], [class*=editor]`)]
+      .filter((e) => visible(e) && !known.some((k) => k.contains(e) || e.contains(k)));
+    for (const e of others.filter((e) => !others.some((o) => o !== e && o.contains(e))).slice(-6)) show("Elsewhere", e, 12);
+    return out.join("\n");
+  }
+
   // --- outlines ----------------------------------------------------------------------
   let layer = null, wanted = {}, hover = null;
   function outline(e, text, color, dash) {
@@ -512,5 +576,5 @@ window.__wh ??= (() => {
   }
   const pickResult = () => { const r = result; result = null; return r; };
 
-  return {detect, state, learn, answered, ignoreSigns, read, settle, later, select, fill, typed, send, marks, pickStart, pickStop, pickResult};
+  return {detect, state, learn, answered, ignoreSigns, read, settle, later, select, fill, typed, send, marks, pickStart, pickStop, pickResult, sketch};
 })();

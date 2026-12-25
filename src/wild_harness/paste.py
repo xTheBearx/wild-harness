@@ -25,6 +25,9 @@ class PasteChat(Chat):
         host = self.site.hosts[0]
         return {"host": host, "on_site": True, "changed": False} | dict.fromkeys(LABELS, "found")
 
+    async def sketch(self) -> str:
+        return "The user carries the messages, so there is no page."
+
     async def rest(self) -> None:
         pass
 
