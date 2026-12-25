@@ -145,6 +145,7 @@ class WindowDriver(Driver):
         self.site = site
         self._playwright = self._browser = self._process = None
         self._loading: set[asyncio.Task] = set()
+        self._tab = None  # the tab opened last
 
     async def start(self) -> None:
         browser = find_browser(self.site.browser)
@@ -199,6 +200,7 @@ class WindowDriver(Driver):
             except PlaywrightError:
                 pass  # the browser shows what went wrong
 
+        self._tab = page
         task = asyncio.create_task(load())
         self._loading.add(task)
         task.add_done_callback(self._loading.discard)
@@ -226,6 +228,9 @@ class WindowDriver(Driver):
         if self._closed():
             raise BrowserError("The browser window was closed. Press Reopen on the Browser tab.")
         pages = self._browser.contexts[0].pages
+        # Never go back to an earlier chat's tab while a new one is still loading or signing in.
+        if self._tab in pages:
+            pages = pages[pages.index(self._tab) :]
         # Sign-in can leave extra tabs, so prefer one on the chat's own host.
         for page in reversed(pages):
             if urlsplit(page.url).hostname in self.site.hosts:

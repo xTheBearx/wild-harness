@@ -241,6 +241,76 @@ def test_own_message_is_not_taken_for_a_reply(make, server):
     assert len(server.received) == 1  # the samples in it were not run and answered
 
 
+CREATE = '~~~~\n@@tool write_file\n{"path": "pi.py"}\n@@content\nprint(3.14)\n@@end\n~~~~'
+
+
+@pytest.mark.parametrize("page", ["", "?plain"])
+@pytest.mark.parametrize("wrong", ["body", "div.turn", ".from-me"])
+def test_a_place_with_own_messages_is_put_right(make, server, project, page, wrong):
+    # The saved place for replies also holds the user's messages, whose samples must not be run.
+    w = make(page, reply=wrong, busy="")
+    until(lambda: w.report.get("input") == "found")
+    server.replies += ["What should it be called?", CREATE, "All done."]
+    w.send("Create a file that prints pi")
+    until(lambda: "be called?" in log_text(w) and not w._busy, 20)
+    if wrong != "div.turn":  # there the newest one is the reply, once the AI has begun
+        assert load_site("fake").reply in ('[data-role="assistant"]', "div.from-it")
+    w.send("pi.py")
+    until(lambda: w.assistant.approval)
+    assert w.assistant.approval.title == "Create pi.py?"
+    w.assistant.allow_button.click()
+    until(lambda: "All done." in log_text(w) and not w._busy)
+    assert len(server.received) == 3 and "sample from" not in "".join(server.received)
+    assert "coding assistant inside" not in log_text(w)
+
+
+def test_latest_reply_after_a_restart_is_not_my_message(make, server, project):
+    w = make(reply=".from-me")
+    until(lambda: w.report.get("input") == "found")
+    server.replies.append(CREATE)
+    w.send("Create a file that prints pi")
+    until(lambda: w.assistant.approval)
+    w.backend.stop()
+    until(lambda: not w._busy)
+    chat = w.backend.chat  # as it is after a restart: it does not know what was sent
+    chat._sent, chat._message, chat.site.reply = [], "", ".from-me"
+    server.replies.append("All done.")
+    w.backend.read_again()
+    until(lambda: w.assistant.approval)
+    assert w.assistant.approval.title == "Create pi.py?"
+    assert "coding assistant inside" not in log_text(w)
+
+
+@pytest.mark.parametrize("page", ["?pauses", "?pauses&plain", "?pauses&stuck"])
+def test_a_pause_is_not_the_end_while_the_page_says_so(make, server, page):
+    w = make(page, busy="", stable_seconds=0.4)
+    until(lambda: w.report.get("input") == "found")
+    server.replies += ["The first half is here. The second half came later.", "A second reply."]
+    w.send("Tell me")
+    until(lambda: "first half" in log_text(w), 20)
+    assert "came later." in log_text(w)
+    if "stuck" in page:  # the sign was left on, so it is no longer waited for
+        w.send("More")
+        until(lambda: "A sec" in log_text(w), 7)
+
+
+def test_picking_my_own_message_is_refused(make, server):
+    w = make("?plain", reply=".from-it")
+    until(lambda: w.report.get("input") == "found")
+    server.replies.append("First.")
+    w.send("Say something")
+    until(lambda: "First." in log_text(w) and not w._busy)
+    picks = iter([("", "clicked"), ("", "div.from-me")])
+
+    async def click(kind):
+        return next(picks)
+
+    w.backend.chat._click = click
+    w.browser.parts["reply"][2].click()
+    until(lambda: "also holds your own message" in log_text(w))
+    assert load_site("fake").reply == ".from-it"
+
+
 def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
     w = make()
     teach(w, server)
@@ -435,9 +505,28 @@ def test_separate_browser_window(make, server):
     assert len(w.backend.chat.driver._browser.contexts[0].pages) == 2
     w.send("again")
     until(lambda: "In a new tab." in log_text(w))
+    assert len(server.received) == 2
     process = w.backend.chat.driver._process
     process.terminate()
     until(lambda: "closed" in log_text(w))
+
+
+def test_new_chat_never_uses_the_old_tab_while_loading(make, server):
+    path = os.environ.get("WILD_HARNESS_BROWSER") or "/opt/pw-browsers/chromium"
+    server.go_on.set()
+    w = make("slow", open_in="edge", browser=path, browser_args=["--headless=new", "--no-sandbox"],
+             reply='[data-role="assistant"]')  # fmt: skip
+    until(lambda: w.report.get("input") == "found", 30)
+    server.go_on.clear()
+    w.new_chat()
+    until(lambda: len(w.backend.chat.driver._browser.contexts[0].pages) == 2)
+    spin(2)
+    assert w.report.get("input") != "found"  # the old tab has a message box, the new one not yet
+    server.go_on.set()
+    until(lambda: w.report.get("input") == "found", 20)
+    server.replies.append("In the new tab.")
+    w.send("again")
+    until(lambda: "In the new tab." in log_text(w))
 
 
 def test_separate_window_waits_for_sign_in(make, server):

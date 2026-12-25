@@ -33,6 +33,10 @@ const bar = (text) => { // a code header or a line of counts, which are not part
 // ?lazy: like duck.ai. Each reply has a hidden heading, and its code is far down the page and
 // not drawn until it is scrolled into view.
 const lazy = q.has("lazy");
+// ?pauses: stops for a while half way, with only a status saying that the AI is at work.
+// ?stuck: that status stays on for good.
+const pauses = q.has("pauses"), status = document.createElement("div");
+status.setAttribute("role", "status"); if (pauses) document.body.append(status);
 const log = document.getElementById("log"), stop = document.getElementById("stop");
 function turn(who) { const d = document.createElement("div"); d.className = "turn " + (who === "user" ? "from-me" : "from-it");
   if (!q.has("plain")) d.dataset.role = who;
@@ -59,7 +63,12 @@ document.getElementById("f").onsubmit = async (ev) => {
   const full = await (await fetch("/reply", {method: "POST", body: text})).text();
   const el = turn("assistant");
   if (formatted) { el.textContent = "Processing..."; await new Promise((r) => setTimeout(r, 4000)); }
-  for (let i = 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(requestAnimationFrame); }
+  if (pauses) {
+    status.textContent = "Generating response"; render(el, full.slice(0, full.length / 2));
+    await new Promise((r) => setTimeout(r, 3500));
+  }
+  for (let i = pauses ? full.length : 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(requestAnimationFrame); }
+  if (pauses) { render(el, full); if (!q.has("stuck")) status.textContent = "Response complete"; }
   stop.disabled = true; document.getElementById("stop2")?.replaceWith(send);
 };
 </script>

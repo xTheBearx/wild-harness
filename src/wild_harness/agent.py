@@ -6,7 +6,7 @@ import platform
 from pathlib import Path
 
 from .mcp_client import McpTools
-from .protocol import INSTRUCTIONS, Call, is_sample, parse_reply, prose
+from .protocol import CLOSING, INSTRUCTIONS, Call, is_sample, parse_reply, prose
 from .tools import ProjectTools, Tool, ToolError, check_args
 
 MAX_STEPS = 25
@@ -127,10 +127,7 @@ class Agent:
             parts.append(f"Result {number}, {call.name[:60]}:\n{result}")
         if dropped:
             parts.append(f"{len(dropped)} further calls were not run: at most 10 per reply.")
-        parts.append(
-            "If the request is now done, say so in a sentence without a tool call. "
-            "If not, carry on."
-        )
+        parts.append(CLOSING)
         return "\n\n".join(parts)
 
     async def _run(self, call: Call) -> str:

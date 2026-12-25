@@ -71,6 +71,10 @@ which parts were found:
 4. If a part is missing or wrong, press **Pick** and click it on the page. For the reply text you
    click the latest reply, then your own latest message, so the two can be told apart.
 
+If the saved place for replies turns out to hold your own messages, it is found again by itself.
+A reply counts as finished once its text stops changing and the page shows no sign that the AI is
+still writing, such as a stop button or "Generating response".
+
 By default you press the site's send button yourself. **Settings** can turn on "Press send for me"
 for sites that allow it. If replies are cut off because the AI pauses to think, raise "Reply is
 done after", or set the "Still-writing selector" to something the page shows only while writing.

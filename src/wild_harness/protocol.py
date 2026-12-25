@@ -160,4 +160,9 @@ Tools:
 The user's request:
 {request}"""
 
+CLOSING = "If the request is now done, say so in a sentence without a tool call. If not, carry on."
+
+# Text found only in the harness's own messages, so a page's text can be told from a reply.
+OWN_TEXT = (INSTRUCTIONS.partition(".")[0], CLOSING)
+
 _SAMPLES = parse(INSTRUCTIONS.replace("{{", "{").replace("}}", "}"))

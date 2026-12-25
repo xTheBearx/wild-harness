@@ -8,10 +8,14 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .driver import BrowserError, Driver, PageBusy
-from .protocol import incomplete
-from .sites import Site
+from .protocol import OWN_TEXT, incomplete
+from .sites import BUILTIN, Site
 
 LABELS = {"input": "Message box", "send": "Send button", "reply": "Reply text"}
+
+
+def letters(text: str) -> str:
+    return "".join(c for c in text if c.isalnum())
 
 
 @dataclass
@@ -29,6 +33,7 @@ class Chat:
         self._waiting = False  # a message was sent and its reply not yet read
         self._last_send = 0.0
         self._message = ""
+        self._sent: list[str] = []  # the start of each message sent in this chat
         self.introduced = False  # the AI has been given its instructions in this chat
 
     @property
@@ -118,6 +123,17 @@ class Chat:
         host = urlsplit(await self.driver.url()).hostname
         if host and host not in self.site.hosts:
             self.site.hosts.append(host)  # the user has just shown that the chat is here
+        if part == "reply":
+            try:
+                chosen = self._selectors | {"reply": selector}
+                text = (await self.driver.call(frame, "state", chosen))["text"]
+            except PageBusy:
+                text = ""
+            if self._is_mine(text):
+                raise BrowserError(
+                    "That place also holds your own message. Pick again: click inside the AI's "
+                    "reply first, then your own message in the chat (not its title)."
+                )
         self.site.frame = frame
         setattr(self.site, part, selector)
         return True
@@ -181,6 +197,7 @@ class Chat:
                 "characters). Lower the longest message in Settings."
             )
         self._waiting, self._message = True, text
+        self._sent.append(letters(text)[:200])
         if self.site.submit == "manual":
             self.ui.press_send(True)
             await self.driver.show()
@@ -226,11 +243,36 @@ class Chat:
             self.ui.press_send(False)
 
     def _is_mine(self, text: str) -> bool:
-        def letters(t: str) -> str:
-            return "".join(c for c in t if c.isalnum())
+        """Whether text read from the page holds a message of the user's, not just a reply."""
+        found, last = letters(text), letters(self._message)
+        starts = [s for s in self._sent if len(s) >= 80] + [letters(t) for t in OWN_TEXT]
+        return any(s in found for s in starts) or (len(last) >= 20 and found == last)
 
-        start = letters(self._message)[:200]
-        return len(start) >= 80 and letters(text).startswith(start)
+    def _pause(self, state: dict, text: str) -> float:
+        """How long the text must stay the same before the reply is taken as finished."""
+        if state["writing"]:  # the page says so, but such signs can also be left on
+            return self.site.stable_seconds * 20
+        # An unfinished tool call means the AI is probably still writing, and the user's own
+        # words mean that it has probably not begun.
+        early = incomplete(text) or letters(text) == letters(self._message)
+        return self.site.stable_seconds * (10 if early else 1)
+
+    async def _find_place(self) -> bool:
+        """Replace a place for replies that turned out to hold the user's own messages."""
+        known = [BUILTIN.get(self.site.name, {}).get("reply", "")]
+        known.append((await self._call("detect"))["reply"])
+        for place in known:
+            if not place or place == self.site.reply:
+                continue
+            state = await self._call("state", self._selectors | {"reply": place})
+            if state["count"] and not self._is_mine(state["text"]):
+                self.site.reply = place
+                self.ui.found()
+                # Don't take a reply to an earlier message for the answer.
+                new = await self._call("answered", self._selectors, self._message)
+                self._baseline = (state["count"], state["text"]) if new is False else (-1, "")
+                return True
+        return False
 
     async def _missed(self) -> Reply | None:
         """Tool calls after the last message that the known reply selector did not catch."""
@@ -238,8 +280,11 @@ class Chat:
             now = await self._call("learn", self._selectors, self._message)
         except PageBusy:
             return None
-        if not now.get("calls"):
+        now["calls"] = [c for c in now.get("calls", []) if not self._is_mine(c)]
+        if not now["calls"]:
             return None
+        if self._is_mine(now["text"]):
+            now |= {"selector": "", "text": ""}
         if now["selector"] and now["selector"] != self.site.reply:
             self.site.reply = now["selector"]
             self.ui.found()
@@ -272,7 +317,9 @@ class Chat:
             if now != last or state["busy"]:
                 last, since = now, time.monotonic()
                 continue
-            wait = self.site.stable_seconds * (10 if incomplete(now["text"]) else 1)
+            if self._is_mine(now["text"]):  # the page shows the message twice; no reply yet
+                now = now | {"selector": "", "text": ""}
+            wait = self._pause(state, now["text"])
             if now["selector"] and idle >= wait:
                 self.site.reply = now["selector"]
                 self.ui.found()
@@ -287,9 +334,12 @@ class Chat:
                 )
         return None
 
-    async def _wait_reply(self) -> Reply:
-        if not self.site.reply and (reply := await self._learn_reply()):
-            return reply
+    async def _wait_reply(self, again: bool = False) -> Reply:
+        if not self.site.reply:
+            if reply := await self._learn_reply():
+                return reply
+            if again:
+                self._baseline = (-1, "")
         last = self._baseline
         since = looked = time.monotonic()
         started = False
@@ -313,20 +363,28 @@ class Chat:
                     self.ui.press_send(False)
                 last, since = now, time.monotonic()
             elif now != self._baseline and now[1].strip():
-                # An unfinished tool call means the AI is probably still writing.
-                wait = self.site.stable_seconds * (10 if incomplete(now[1]) else 1)
-                if idle >= wait:
+                if idle >= self._pause(state, now[1]):
                     try:
+                        if state["writing"]:
+                            await self._call("ignoreSigns")
                         data = await self._call("read", self._selectors)
                     except PageBusy:
                         continue
+                    if self._is_mine(data["text"]):
+                        try:
+                            found = not again and await self._find_place()
+                        except PageBusy:
+                            continue
+                        if again or not (found or self._message):
+                            raise BrowserError(
+                                "The place set for replies holds your own message. On the Browser "
+                                "tab, press Pick for the reply text. Then read the latest reply."
+                            )
+                        if not found:
+                            self.site.reply = ""  # learn it as on a new website
+                        return await self._wait_reply(again=True)
                     if "@@tool" not in data["text"] and (missed := await self._missed()):
                         return missed
-                    if self._is_mine(data["text"]):
-                        raise BrowserError(
-                            "The place set for replies holds your own message. On the Browser "
-                            "tab, press Pick for the reply text. Then read the latest reply."
-                        )
                     self._waiting = False
                     return Reply(**data)
             elif idle > self.site.stable_seconds and time.monotonic() - looked > 3:
@@ -334,6 +392,11 @@ class Chat:
                 looked = time.monotonic()
                 if missed := await self._missed():
                     return missed
+                try:
+                    if not again and not state["count"] and await self._find_place():
+                        return await self._wait_reply(again=True)
+                except PageBusy:
+                    continue
             if idle > self.site.reply_timeout and (started or self.site.submit == "auto"):
                 raise BrowserError("No reply arrived. Check the Browser tab.")
 

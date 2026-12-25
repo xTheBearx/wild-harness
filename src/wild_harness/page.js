@@ -108,6 +108,28 @@ window.__wh ??= (() => {
     return Boolean(box && idle) && near(box).some((b) => !idle.has(b) && /\bstop\b/.test(label(b)) && !/record|listen|dictat|voice/.test(label(b)));
   }
 
+  // Other signs that a reply is being written: something marked as busy or streaming, or a
+  // status such as "Generating response". They are less sure than a stop button, so they only
+  // make the harness wait longer. Those shown before the message was sent mean something else.
+  const BUSY = '[aria-busy="true"], [data-is-streaming="true"], [data-streaming="true"], [role="progressbar"]:not([aria-valuenow]), .result-streaming, [class*="typing-indicator"]';
+  const STATUS = '[role="status"], [aria-live="polite"], [aria-live="assertive"]';
+  const AT_WORK = /^\W*(generating|thinking|processing|typing|writing|loading|working|searching|reasoning|answering)\b.{0,60}$/i;
+  let usual = new WeakSet(), stale = new Set();
+  function signs() {
+    const found = [...document.querySelectorAll(BUSY)].filter(visible).map((e) => ({e, sign: BUSY.split(", ").find((s) => e.matches(s))}));
+    for (const e of document.querySelectorAll(STATUS)) {
+      const text = (e.innerText ?? "").trim();
+      if (AT_WORK.test(text) && visible(e)) found.push({e, sign: text.toLowerCase().replace(/\d+/g, "")});
+    }
+    for (const sign of stale) if (!found.some((f) => f.sign === sign)) stale.delete(sign); // it went off after all
+    return found.filter(({e, sign}) => !usual.has(e) && !stale.has(sign));
+  }
+  // A sign that stays on long after the text stopped changing says nothing about replies.
+  function ignoreSigns() {
+    for (const {sign} of signs()) stale.add(sign);
+    return true;
+  }
+
   function detect() {
     const out = {input: "", send: "", reply: ""};
     if (all("input[type=password]").some(visible)) return out; // a sign-in page
@@ -143,6 +165,7 @@ window.__wh ??= (() => {
       send: all(s.send).some(visible),
       sendable: s.send ? all(s.send).some((e) => visible(e) && enabled(e)) : true,
       busy: s.busy ? all(s.busy).some((e) => visible(e) && enabled(e)) : writing(first(s.input)),
+      writing: signs().length > 0,
       blocked: all(s.blocked).some(visible),
       count: found.length,
       text: last ? said(last) : "",
@@ -215,6 +238,16 @@ window.__wh ??= (() => {
     return {sent: true, selector: replies(reply, user), text, calls: texts};
   }
 
+  // Whether the last reply comes after the message, so it answers that one and not an earlier
+  // one. Null if the page does not show the message.
+  function answered(s, message) {
+    const start = squash(message).slice(0, 80), last = all(s.reply).at(-1);
+    let user = null;
+    if (start) for (let e = document.body; e; e = [...e.children].findLast((c) => c !== layer && squash(textOf(c)).includes(start))) user = e;
+    if (!user || user === document.body || !last) return null;
+    return Boolean(user.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
   // The reply without the page's own small print: button rows, code headers, token counts,
   // and headings such as "Duck.ai said" that are there only for screen readers.
   function said(reply) {
@@ -263,6 +296,7 @@ window.__wh ??= (() => {
     const box = allowed(hosts) && first(s.input);
     if (!box) return false;
     noteIdle(box);
+    usual = new WeakSet(signs().map(({e}) => e));
     typedOnce = true;
     textOf(document.body);
     before = new Set(toolCalls("", box).map((c) => squash(c.text)));
@@ -375,5 +409,5 @@ window.__wh ??= (() => {
   }
   const pickResult = () => { const r = result; result = null; return r; };
 
-  return {detect, state, learn, read, fill, typed, send, marks, pickStart, pickStop, pickResult};
+  return {detect, state, learn, answered, ignoreSigns, read, fill, typed, send, marks, pickStart, pickStop, pickResult};
 })();
