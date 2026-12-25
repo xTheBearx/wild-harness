@@ -1,0 +1,135 @@
+"""The loop: send a message, run the tools the reply asks for, send the results back."""
+
+from __future__ import annotations
+
+import platform
+from pathlib import Path
+
+from .mcp_client import McpTools
+from .protocol import INSTRUCTIONS, Call, parse_reply, prose
+from .tools import ProjectTools, Tool, ToolError, check_args
+from .ui import UI
+
+MAX_STEPS = 25
+
+
+class Agent:
+    def __init__(self, chat, mcp: McpTools, project: Path, ui: UI) -> None:
+        self.chat = chat  # anything with send(text), wait_reply() and new_chat()
+        self.mcp = mcp
+        self.ui = ui
+        self.project = project
+        self.tools = {t.name: t for t in ProjectTools(project, ui).all()}
+        if mcp.tools:
+            extra = Tool(
+                "describe_tool", "Show the arguments of an MCP tool. Use it before calling one.",
+                {"name": "full MCP tool name"}, self._describe,
+            )  # fmt: skip
+            more = Tool("list_mcp_tools", "List all MCP tools.", {}, self._list_mcp)
+            self.tools |= {extra.name: extra, more.name: more}
+        self.introduced = False
+
+    async def _describe(self, name: str) -> str:
+        return self.mcp.describe(name)
+
+    def _mcp_lines(self) -> list[str]:
+        lines = []
+        for name, (_, tool) in self.mcp.tools.items():
+            summary = " ".join((tool.description or "").split())[:120]
+            lines.append(f"- {name}: {summary}")
+        return lines
+
+    async def _list_mcp(self) -> str:
+        return "\n".join(self._mcp_lines())
+
+    def _tool_list(self, limit: int) -> str:
+        lines = []
+        for t in self.tools.values():
+            params = "; ".join(
+                f"{p.rstrip('?')} ({'optional, ' if p.endswith('?') else ''}{d})"
+                for p, d in t.params.items()
+            )
+            lines.append(f"- {t.name}: {t.description} Arguments: {params or 'none'}")
+        used, hidden = sum(map(len, lines)), 0
+        for line in self._mcp_lines():
+            used += len(line) + 1
+            if used > limit:
+                hidden += 1
+            else:
+                lines.append(line)
+        if hidden:
+            lines.append(f"- {hidden} more MCP tools; call list_mcp_tools to see them.")
+        return "\n".join(lines)
+
+    async def new_chat(self) -> None:
+        await self.chat.new_chat()
+        self.introduced = False
+
+    async def turn(self, request: str) -> None:
+        limit = self.chat.site.max_chars
+        message = request
+        if not self.introduced:
+            message = INSTRUCTIONS.format(
+                project=self.project.name, system=platform.system(),
+                tools=self._tool_list(limit // 3), request=request,
+            )  # fmt: skip
+        if len(message) > limit:
+            raise ToolError(
+                f"That message is too long for this site ({len(message)} of {limit} characters). "
+                "Put the text in a file and ask the AI to read it."
+            )
+        await self.chat.send(message)
+        self.introduced = True
+        await self.resume()
+
+    async def resume(self) -> None:
+        """Read the reply now on the page and carry on from it."""
+        step = 0
+        while True:
+            reply = await self.chat.wait_reply()
+            calls = parse_reply(reply.text, reply.blocks)
+            if shown := prose(reply.text):
+                self.ui.say(f"\n{shown}")
+            if not calls:
+                return
+            step += 1
+            if step % MAX_STEPS == 0 and await self.ui.approve(
+                f"The AI has used tools {step} times in a row. Keep going?"
+            ):
+                return
+            await self.chat.send(await self._run_all(calls))
+
+    async def _run_all(self, calls: list[Call]) -> str:
+        budget = self.chat.site.max_chars - 300
+        calls, dropped = calls[:10], calls[10:]
+        share = budget // len(calls) - 100
+        parts = []
+        for number, call in enumerate(calls, 1):
+            result = await self._run(call)
+            if len(result) > share:
+                result = (
+                    result[:share]
+                    + f"\n[cut: {len(result) - share} more characters. Ask for a smaller part.]"
+                )
+            parts.append(f"Result {number}, {call.name[:60]}:\n{result}")
+        if dropped:
+            parts.append(f"{len(dropped)} further calls were not run: at most 10 per reply.")
+        parts.append("Continue with more tool calls, or give your final answer.")
+        return "\n\n".join(parts)
+
+    async def _run(self, call: Call) -> str:
+        try:
+            if call.error:
+                raise ToolError(call.error)
+            if call.name in self.mcp.tools:
+                return await self.mcp.call(call.name, call.args)
+            tool = self.tools.get(call.name)
+            if not tool:
+                raise ToolError(f"No tool named {call.name}. Tools: {', '.join(self.tools)}")
+            check_args(tool, call.args)
+            brief = " ".join(f"{k}={str(v)[:60]!r}" for k, v in call.args.items())
+            self.ui.note(f"> {call.name} {brief}")
+            return await tool.run(**call.args)
+        except (ToolError, OSError) as e:
+            self.ui.note(f"  {call.name}: {str(e)[:300]}")
+            return f"Error: {e}"

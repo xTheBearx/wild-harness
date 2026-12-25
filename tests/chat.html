@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><title>Fake chat</title>
+<div id="log"></div>
+<form id="f"><textarea name="msg" rows="3"></textarea><button type="submit" aria-label="Send">Go</button></form>
+<button id="stop" aria-label="Stop" disabled>Stop</button>
+<script>
+// Streams replies from /reply a few characters at a time, rendering ~~~~ fences as <pre>.
+const log = document.getElementById("log"), stop = document.getElementById("stop");
+function turn(who) { const d = document.createElement("div"); d.className = "turn"; d.dataset.role = who;
+  const b = document.createElement("div"); b.className = "body"; d.append(b); log.append(d); return b; }
+function render(el, text) { el.replaceChildren(...text.split(/^~~~~$\n?/m).map((t, i) => {
+  const n = document.createElement(i % 2 ? "pre" : "p"); n.textContent = t; return n; })); }
+document.getElementById("f").onsubmit = async (ev) => {
+  ev.preventDefault(); const box = document.querySelector("textarea"), text = box.value; box.value = "";
+  turn("user").textContent = text; stop.disabled = false;
+  const full = await (await fetch("/reply", {method: "POST", body: text})).text();
+  const el = turn("assistant");
+  for (let i = 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(r => setTimeout(r, 10)); }
+  stop.disabled = true;
+};
+</script>
