@@ -9,8 +9,19 @@ import re
 from pathlib import Path
 
 from .attach import Part, mentioned
+from .chat import Reply
 from .mcp_client import McpTools
-from .protocol import CLOSING, INSTRUCTIONS, Call, is_sample, parse_reply, prose
+from .protocol import (
+    ATTACHED,
+    CLOSING,
+    GO_ON,
+    INSTRUCTIONS,
+    Call,
+    is_sample,
+    parse_reply,
+    promises,
+    prose,
+)
 from .tools import ProjectTools, Tool, ToolError, check_args, is_secret, numbered, pick_lines
 
 MAX_STEPS = 25
@@ -211,8 +222,8 @@ class Agent:
                 f"That message is too long for this site ({len(message)} of {limit} characters). "
                 "Put the text in a file and ask the AI to read it."
             )
-        if attached := await self._attached(request, parts or [], limit - len(message) - 40):
-            message += f"\n\nAttached by the user:\n\n{attached}"
+        if attached := await self._attached(request, parts or [], limit - len(message) - 100):
+            message += f"\n\n{ATTACHED}\n\n{attached}"
         await self.chat.send(message)
         self.sent = self.chat.introduced = True
         self.chat.shown |= self._showing
@@ -221,16 +232,34 @@ class Agent:
         self.chat.switched.clear()
         await self.resume()
 
-    async def resume(self) -> None:
-        """Read the reply now on the page and carry on from it."""
-        step = 0
+    async def resume(self, reply: Reply | None = None) -> None:
+        """Carry on from this reply, or from the one that is on the page or on its way."""
+        step, asked = 0, False
+        may_ask = not reply  # an answer the user got on the page is taken as it is
         while True:
-            reply = await self.chat.wait_reply()
+            reply = reply or await self.chat.wait_reply()
             calls = parse_reply(reply.text, reply.blocks)
+            if reply.other:
+                found = "Found another answer on the page"
+                if calls:  # the results have to go to the AI that asked for them
+                    found += ". If the page offers to continue with that answer, press that now"
+                self.ui.activity(found, reply.text)
             if shown := prose(reply.text):
                 self.ui.say(shown)
+            if not calls and may_ask and promises(shown):
+                self.ui.activity("It only said what it will do, so it is asked to do it now", GO_ON)
+                may_ask, asked, reply = False, True, None
+                await self.chat.send(GO_ON)
+                continue
             if not calls:
+                await self.chat.rest()
+                if asked and promises(shown):
+                    raise ToolError(
+                        "The AI says what it will do, but does not do it, even when asked again. "
+                        "Try again in a new chat, or choose a stronger model on the website."
+                    )
                 return
+            may_ask, asked, reply = True, False, None
             step += 1
             if step % MAX_STEPS == 0 and await self.ui.approve(
                 f"The AI has used tools {step} times in a row. Keep going?"

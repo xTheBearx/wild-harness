@@ -9,9 +9,20 @@ from conftest import FakeUI
 
 from wild_harness.agent import Agent, shares, shorten
 from wild_harness.attach import Part, matches, mentioned
+from wild_harness.chat import same_answer
 from wild_harness.driver import EXTENSION, BrowserError, find_extension, refuse_if_blocked
 from wild_harness.mcp_client import McpTools
-from wild_harness.protocol import INSTRUCTIONS, incomplete, is_sample, parse, parse_reply, prose
+from wild_harness.protocol import (
+    ATTACHED,
+    GO_ON,
+    INSTRUCTIONS,
+    incomplete,
+    is_sample,
+    parse,
+    parse_reply,
+    promises,
+    prose,
+)
 from wild_harness.sites import Site, SiteError, load_site, site_names
 from wild_harness.tools import Change, ProjectTools, ToolError, check_args, file_filter, fit, tidy
 from wild_harness.ui import clean
@@ -404,6 +415,9 @@ class FakeChat:
         assert len(text) <= self.site.max_chars
         self.sent.append(text)
 
+    async def rest(self):
+        self.rested = True
+
     async def wait_reply(self):
         from wild_harness.chat import Reply
 
@@ -431,10 +445,7 @@ async def test_files_go_along_with_a_request(project):
     (project / "a.vhd").write_text("one\ntwo\nthree\n")
     (project / "big.vhd").write_text("line\n" * 5000)
     await agent.turn("Fix @a.vhd")
-    assert (
-        chat.sent[0]
-        == "Fix @a.vhd\n\nAttached by the user:\n\na.vhd, lines 1-3 of 3:\none\ntwo\nthree"
-    )
+    assert chat.sent[0] == f"Fix @a.vhd\n\n{ATTACHED}\n\na.vhd, lines 1-3 of 3:\none\ntwo\nthree"
     await agent.turn("Now a.vhd and big.vhd")  # known already, and too big to send unasked
     assert chat.sent[1] == "Now a.vhd and big.vhd"
     (project / "a.vhd").write_text("changed\n")
@@ -448,3 +459,73 @@ async def test_files_go_along_with_a_request(project):
     with pytest.raises(ToolError, match="Nothing was sent"):
         await agent.turn("Use @.env")
     assert len(chat.sent) == 4 and not agent.sent
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I'll check the file first, then make the smallest change to include the current time.",
+        "Not yet\u2014I haven\u2019t read the project file. I\u2019ll check it now.",
+        "Sure! Let me take a look at the file you attached.",
+        "I will now quickly read a.vhd",
+        "I'm going to add the reset.",
+        "Checking the file now.",
+        "Reading cwd_output.py...",
+        "Let's look at it first.",
+    ],
+)
+def test_a_reply_that_only_promises(text):
+    assert promises(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I created pi.py. It prints 3.14.",
+        "Done. Let me know if you want more digits.",
+        "It is done. I'll add a testbench if you like.",
+        "Once you press Allow, I'll make the change.",
+        "I'll need the clock's frequency. Which one is it?",
+        "Tell me the name and I'll create it.",
+        "I'll be happy to help.",
+        "Adding a reset fixed the problem.",
+        "The process will check the reset first.",
+        "I'll add a counter. " + "It counts the clock edges. " * 30,
+        "",
+    ],
+)
+def test_a_reply_that_is_finished(text):
+    assert not promises(text)
+
+
+async def test_an_ai_that_only_promises_is_asked_once(project):
+    look = '@@tool read_file\n{"path": "a.txt"}\n@@end'
+    (project / "a.txt").write_text("hi\n")
+    chat, ui = FakeChat(["I'll check it.", look, "Now I'll fix it.", "Done."]), FakeUI()
+    await Agent(chat, NoMcp(), project, ui).turn("Fix it")
+    assert chat.sent[1] == chat.sent[3] == GO_ON and "hi" in chat.sent[2] and chat.rested
+    assert "asked to do it now ok" in ui.output
+
+    chat = FakeChat(["I'll check it."] * 3)
+    with pytest.raises(ToolError, match="even when asked again"):
+        await Agent(chat, NoMcp(), project, FakeUI()).turn("Fix it")
+    assert chat.sent == ["Fix it", GO_ON] and chat.rested
+
+
+def test_a_saved_place_gets_places_found_since():
+    site = load_site("duck")
+    places, site.reply = site.reply, "div[data-activeresponse]"
+    site.save()
+    assert "second-opinion" in places and load_site("duck").reply == places
+    site.reply = "main article"
+    site.save()
+    assert load_site("duck").reply == "main article"
+
+
+def test_a_touched_up_answer_is_not_a_new_one():
+    look, name = '@@tool read_file\n{"path": "a.vhd"}\n@@end', "Second Opinion\n\n"
+    assert same_answer(name + look, name + "Gemma 4 31B\n\n" + look)
+    assert not same_answer(name + look, name + look.replace("a.vhd", "b.vhd"))
+    assert not same_answer("I'll check it.", look) and not same_answer("", look)
+    assert same_answer("It prints the folder.", "Gemma 4 31B\nIt prints the folder.")
+    assert not same_answer(name + "It prints the folder.", name + "It prints a name.")

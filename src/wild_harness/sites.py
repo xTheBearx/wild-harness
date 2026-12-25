@@ -86,7 +86,7 @@ BUILTIN = {
         hosts=["duck.ai", "duckduckgo.com"],
         input='textarea[name="user-prompt"]',
         send='form:has(textarea[name="user-prompt"]) button[type="submit"]',
-        reply="div[data-activeresponse]",
+        reply='div[data-activeresponse], [data-testid="second-opinion-message"]',
         busy='button[aria-label="Stop generating"]',
         blocked='[data-testid^="anomaly-modal"], [data-testid="chat-input-error-messaging"]',
     ),
@@ -106,6 +106,9 @@ def load_site(name: str) -> Site:
             data |= tomllib.loads(path.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as e:
             raise SiteError(f"{path}: {e}") from e
+    built_in = BUILTIN.get(name, {}).get("reply", "")
+    if data.get("reply") in built_in.split(", "):  # saved when fewer places were known
+        data["reply"] = built_in
     if data.pop("window", False):  # as saved by earlier versions
         data.setdefault("open_in", "edge")
     if not data:

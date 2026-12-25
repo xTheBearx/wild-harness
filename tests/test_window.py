@@ -18,6 +18,7 @@ from wild_harness.assistant import ChangesCard
 from wild_harness.chat import LABELS
 from wild_harness.dialogs import AddSite, Settings
 from wild_harness.editor import EditorPane, FileEditor
+from wild_harness.protocol import ATTACHED
 from wild_harness.sites import Site, load_site
 from wild_harness.theme import C, app_icon, apply
 from wild_harness.window import BROWSER, EDITOR, MainWindow
@@ -289,7 +290,7 @@ def test_a_pause_is_not_the_end_while_the_page_says_so(make, server, page):
     until(lambda: w.report.get("input") == "found")
     server.replies += ["The first half is here. The second half came later.", "A second reply."]
     w.send("Tell me")
-    until(lambda: "first half" in log_text(w), 20)
+    until(lambda: "first half" in log_text(w) and not w._busy, 20)
     assert "came later." in log_text(w)
     if "stuck" in page:  # the sign was left on, so it is no longer waited for
         w.send("More")
@@ -795,7 +796,7 @@ def test_send_lines_and_files_along(make, server, project):
     w.assistant.send_button.click()
     until(lambda: "Got both." in log_text(w) and not w._busy)
     assert server.received[0].endswith(
-        "Explain with @pins/top.xdc\n\nAttached by the user:\n\na.vhd, lines 2-2 of 3:\n  q <= d;"
+        f"Explain with @pins/top.xdc\n\n{ATTACHED}\n\na.vhd, lines 2-2 of 3:\n  q <= d;"
         "\n\npins/top.xdc, lines 1-1 of 1:\n# pins"
     )
     assert not w.assistant.parts and not ask.toPlainText()
@@ -832,3 +833,55 @@ def test_changes_from_disk_can_be_undone(app, tmp_path, new):
     assert editor.toPlainText() == "a\nb\nc\nd\nmine\n" and editor.dirty
     editor.undo()
     assert editor.toPlainText() == "a\nb\nc\nd\n"
+
+
+LOOK = '~~~~\n@@tool read_file\n{"path": "a.vhd"}\n@@end\n~~~~\n'
+
+
+@pytest.mark.parametrize("kind", ["card", "again"])
+def test_another_answer_on_the_page_is_used(make, server, project, kind):
+    w = make()
+    teach(w, server)
+    place = load_site("fake").reply
+    server.replies += ["It holds a register.", LOOK, "Now I know."]
+    w.send("What is in a.vhd?")
+    until(lambda: "a register." in log_text(w) and not w._busy)
+    js(w, f"void another('{kind}')")
+    until(lambda: "Now I know." in log_text(w) and not w._busy)
+    assert "Found another answer on the page. If the page offers" in log_text(w)
+    assert server.received[1] == f"({kind})" and "q <= d;" in server.received[2]
+    spin(2.5)
+    assert len(server.received) == 3 and load_site("fake").reply == place  # used once
+
+
+def test_another_answer_instead_of_pressing_send(make, server, project):
+    w = make(submit="manual")
+    teach(w, server)
+    press = "document.querySelector('[type=submit]').click()"
+    server.replies += ["I'll check the file first.", LOOK, "Now I know."]
+    w.send("What is in a.vhd?")
+    until(lambda: js(w, "box.value").startswith("You are"))
+    until(lambda: w.assistant._send_card)
+    js(w, press)
+    until(lambda: "no tool call" in js(w, "box.value"))
+    assert "asked to do it now" in log_text(w)
+    js(w, "void another('card')")
+    until(lambda: "Result 1" in js(w, "box.value"))
+    assert "Found another answer on the page. If the page offers" in log_text(w)
+    js(w, "keep()")
+    spin(2.5)
+    assert "Result 1" in js(w, "box.value") and "press send" in w.status.text()
+    js(w, press)
+    until(lambda: "Now I know." in log_text(w) and not w._busy)
+    assert log_text(w).count("Found another answer") == 1
+
+
+def test_another_conversation_is_left_alone(make, server, project):
+    w = make()
+    teach(w, server)
+    server.replies += ["It holds a register."]
+    w.send("What is in a.vhd?")
+    until(lambda: "a register." in log_text(w) and not w._busy)
+    js(w, f"void elsewhere({json.dumps(EDIT)})")
+    spin(4)
+    assert not w._busy and not w.assistant.approval and len(server.received) == 1

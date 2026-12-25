@@ -52,6 +52,21 @@ function render(el, text) { el.replaceChildren(...text.split(/^~~~~$\n?/m).map((
     h.style = "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;white-space:nowrap"; gap.style.height = "5000px";
     el.prepend(h, gap);
   } }
+// What some sites offer under a reply: the answer of another AI in a card of its own, or a new
+// try that takes the place of the reply.
+window.another = async (kind) => {
+  stop.disabled = false;
+  const full = await (await fetch("/reply", {method: "POST", body: "(" + kind + ")"})).text();
+  let el;
+  if (kind === "card") { el = document.createElement("section"); el.className = "opinion"; log.append(el); }
+  else { log.lastElementChild.remove(); el = turn("assistant"); }
+  for (let i = 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(requestAnimationFrame); }
+  stop.disabled = true;
+};
+// The card's answer is chosen to go on with, and the page changes the card a little.
+window.keep = () => { const n = document.querySelector(".opinion").cloneNode(true); n.prepend(Object.assign(document.createElement("p"), {textContent: "Name of the AI"})); document.querySelector(".opinion").replaceWith(n); };
+// Another conversation, opened from the page's own list of chats.
+window.elsewhere = (text) => { log.replaceChildren(); turn("user").textContent = "An old question"; render(turn("assistant"), text); };
 document.getElementById("f").onsubmit = async (ev) => {
   ev.preventDefault(); const text = "value" in box ? box.value : box.innerText;
   if ("value" in box) box.value = ""; else box.textContent = "";

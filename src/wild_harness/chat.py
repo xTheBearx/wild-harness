@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 
 from .driver import BrowserError, Driver, PageBusy
-from .protocol import OWN_TEXT, incomplete
+from .protocol import OWN_TEXT, incomplete, parse
 from .sites import BUILTIN, Site
 from .tools import Change
 
@@ -19,10 +20,21 @@ def letters(text: str) -> str:
     return "".join(c for c in text if c.isalnum())
 
 
+def same_answer(old: str, new: str) -> bool:
+    """Whether a page only touched up an answer. Duck.ai, for one, adds the name of the AI when
+    the user chooses to continue with its answer."""
+    calls = parse(old)
+    if calls or parse(new):
+        return calls == parse(new)
+    lines = [[letters(line) for line in text.split("\n") if letters(line)] for text in (old, new)]
+    return SequenceMatcher(None, *lines, autojunk=False).ratio() > 0.5
+
+
 @dataclass
 class Reply:
     text: str
     blocks: list[str]
+    other: bool = False  # not the answer to the last message, but one the user got on the page
 
 
 class Chat:
@@ -35,6 +47,8 @@ class Chat:
         self._last_send = 0.0
         self._message = ""
         self._sent: list[str] = []  # the start of each message sent in this chat
+        self._resting: str | None = None  # the last reply once the turn is over, else None
+        self._late: tuple[dict, float] | None = None  # such an answer, and since when it is there
         self.introduced = False  # the AI has been given its instructions in this chat
         self.shown: dict[str, str] = {}  # attached files, as the AI last got them whole
         self.switched: list[Change] = []  # undone or made again since the last request
@@ -178,7 +192,38 @@ class Chat:
                 self.ui.hint("Waiting for the message box. Sign in on the Browser tab if needed")
             await asyncio.sleep(0.4)
 
+    async def rest(self) -> None:
+        """The turn is over: remember what the page shows, so that later() finds what is new."""
+        self._late = None
+        try:
+            self._resting = await self._call("settle", self._selectors, self._message)
+        except PageBusy:
+            self._resting = None
+
+    async def later(self) -> Reply | None:
+        """Another finished answer that the user got on the page after the turn, such as a
+        second opinion or a new try. It is None as long as there is none."""
+        if self._resting is None:
+            return None
+        state = await self._state()
+        now = state and await self._call("later", self._selectors, self._message)
+        if (
+            not now
+            or not now["text"].strip()
+            or state["busy"]
+            or same_answer(self._resting, now["text"])
+        ):
+            self._late = None
+        elif not self._late or self._late[0] != now:
+            self._late = (now, time.monotonic())
+        elif time.monotonic() - self._late[1] >= self._pause(state, now["text"]):
+            await self.rest()
+            if not self._is_mine(now["text"]):
+                return Reply(now["text"], now["blocks"], other=True)
+        return None
+
     async def send(self, text: str) -> None:
+        self._resting = None
         state = await self.ready()
         if self._waiting:
             # The last reply was interrupted; let it settle so it isn't taken for the next one.
@@ -241,9 +286,26 @@ class Chat:
 
     async def wait_reply(self) -> Reply:
         try:
-            return await self._wait_reply()
+            reply = await self._wait_reply()
+            reply.other = await self._unsent()
+            return reply
         finally:
             self.ui.press_send(False)
+
+    async def _unsent(self) -> bool:
+        """Whether the last message still waits in the message box for the user to send it."""
+        if self.site.submit != "manual" or not self._message:
+            return False
+        try:
+            typed = await self._call("typed", self._selectors)
+        except PageBusy:
+            return False
+        return letters(typed) == letters(self._message)
+
+    async def _touched_up(self, now: tuple[int, str]) -> bool:
+        """Whether this is still the old reply, and the message has yet to be sent."""
+        count, text = self._baseline
+        return now[0] == count and same_answer(text, now[1]) and await self._unsent()
 
     def _is_mine(self, text: str) -> bool:
         """Whether text read from the page holds a message of the user's, not just a reply."""
@@ -360,6 +422,8 @@ class Chat:
                     "out on the Browser tab."
                 )
             now = (state["count"], state["text"])
+            if not started and now != self._baseline and await self._touched_up(now):
+                self._baseline = last = now
             if now != last or state["busy"]:
                 if not started and (now != self._baseline or state["busy"]):
                     started = True

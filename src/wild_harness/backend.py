@@ -321,6 +321,8 @@ class Backend(QObject):
         while True:
             try:
                 await self._survey(chat=chat)
+                if not self._turn and (reply := await chat.later()):
+                    self._submit(self._start(lambda reply=reply: self.agent.resume(reply)))
             except PageBusy:
                 pass
             except TabClosed:

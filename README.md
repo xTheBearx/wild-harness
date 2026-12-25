@@ -101,6 +101,13 @@ If the saved place for replies turns out to hold your own messages, it is found 
 A reply counts as finished once its text stops changing and the page shows no sign that the AI is
 still writing, such as a stop button or "Generating response".
 
+If the AI only says what it will do ("I'll check the file first") and stops there, it is asked once
+to go ahead. On sites where you press send yourself, that message waits in the box for you.
+
+You can also use what the page offers for another answer, such as Duck.ai's **2nd Opinion**. If the
+new answer uses a tool, the harness carries on from it. To stay with that AI, press **Continue With
+This Answer** on the page before you press Ask; otherwise the result goes to the first AI.
+
 By default you press the site's send button yourself. **Settings** can turn on "Press send for me"
 for sites that allow it. If replies are cut off because the AI pauses to think, raise "Reply is
 done after", or set the "Still-writing selector" to something the page shows only while writing.

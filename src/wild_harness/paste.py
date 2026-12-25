@@ -28,6 +28,9 @@ class PasteChat(Chat):
         host = self.site.hosts[0]
         return {"host": host, "on_site": True, "changed": False} | dict.fromkeys(LABELS, "found")
 
+    async def rest(self) -> None:
+        pass
+
     async def outline(self, on: bool) -> None:
         pass
 

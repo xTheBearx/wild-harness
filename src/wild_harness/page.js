@@ -238,13 +238,19 @@ window.__wh ??= (() => {
     return {sent: true, selector: replies(reply, user), text, calls: texts};
   }
 
+  // The part of the page that shows the message, or null.
+  function shownAt(message) {
+    const start = squash(message).slice(0, 80);
+    let user = null;
+    if (start) for (let e = document.body; e; e = [...e.children].findLast((c) => c !== layer && squash(textOf(c)).includes(start))) user = e;
+    return user === document.body ? null : user;
+  }
+
   // Whether the last reply comes after the message, so it answers that one and not an earlier
   // one. Null if the page does not show the message.
   function answered(s, message) {
-    const start = squash(message).slice(0, 80), last = all(s.reply).at(-1);
-    let user = null;
-    if (start) for (let e = document.body; e; e = [...e.children].findLast((c) => c !== layer && squash(textOf(c)).includes(start))) user = e;
-    if (!user || user === document.body || !last) return null;
+    const user = shownAt(message), last = all(s.reply).at(-1);
+    if (!user || !last) return null;
     return Boolean(user.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING);
   }
 
@@ -288,6 +294,29 @@ window.__wh ??= (() => {
     return {text: said(last), blocks: blocks.map((p) => p.innerText)};
   }
 
+  // After a turn the user may get another answer on the page: a second opinion from another AI,
+  // or a new try. It counts only while the conversation is the same one, and only if it is new.
+  let rest = null;
+  function settle(s, message) {
+    textOf(document.body);
+    const last = all(s.reply).at(-1), anchor = shownAt(message) ?? last;
+    before = new Set(toolCalls("", first(s.input)).map((c) => squash(c.text)));
+    rest = anchor && {anchor, sign: squash(anchor.innerText).slice(0, 200), last, size: -1, found: null};
+    return rest ? (last ? said(last) : "") : null;
+  }
+  function later(s, message) {
+    if (!rest?.anchor.isConnected || !squash(rest.anchor.innerText).includes(rest.sign)) return null;
+    const size = document.body.textContent.length; // looking closer takes long on a long page
+    if (size === rest.size) return rest.found;
+    const last = all(s.reply).at(-1), calls = learn(s, message).calls ?? [];
+    const fresh = last && last !== rest.last && last !== rest.anchor
+      && rest.anchor.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING;
+    let found = fresh ? read(s) : {text: "", blocks: []};
+    if (calls.length && !found.text.includes("@@tool")) found = {text: calls.map((c) => c.trim()).join("\n"), blocks: calls};
+    Object.assign(rest, {size, found});
+    return found;
+  }
+
   // The host is checked in the same step as the typing, so a page that has just moved on
   // to another site can never receive the message.
   const allowed = (hosts) => hosts.includes(location.hostname);
@@ -295,6 +324,7 @@ window.__wh ??= (() => {
   function fill(s, text, hosts) {
     const box = allowed(hosts) && first(s.input);
     if (!box) return false;
+    rest = null;
     noteIdle(box);
     usual = new WeakSet(signs().map(({e}) => e));
     typedOnce = true;
@@ -409,5 +439,5 @@ window.__wh ??= (() => {
   }
   const pickResult = () => { const r = result; result = null; return r; };
 
-  return {detect, state, learn, answered, ignoreSigns, read, fill, typed, send, marks, pickStart, pickStop, pickResult};
+  return {detect, state, learn, answered, ignoreSigns, read, settle, later, fill, typed, send, marks, pickStart, pickStop, pickResult};
 })();
