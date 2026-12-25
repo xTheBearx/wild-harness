@@ -19,6 +19,9 @@ edit project files, run commands, and call MCP servers.
   satisfy the terms is for you to judge. For a work site, check your employer's policy.
 - **What the AI reads goes to the website.** It can read the project folder without asking.
   Files that often hold secrets (`.env`, keys, credentials) need your approval first.
+- Qwen's website terms (checked 25 December 2026) forbid "using bots to access the Service" and
+  output by "automated or programmatic means". Its models can be run on your own computer instead,
+  as described below.
 - wild-harness does not get around CAPTCHAs, rate limits or bot checks. It stops and hands
   over to you.
 
@@ -70,6 +73,19 @@ which parts were found:
 By default you press the site's send button yourself. **Settings** can turn on "Press send for me"
 for sites that allow it. If replies are cut off because the AI pauses to think, raise "Reply is
 done after", or set the "Still-writing selector" to something the page shows only while writing.
+
+## Using a model on your own computer
+
+This needs no account, and nothing leaves your computer. [llama.cpp](https://github.com/ggml-org/llama.cpp)
+runs a model and gives it a chat page:
+
+```
+llama-server -hf bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M -c 16384
+```
+
+Then add `http://localhost:8080` as a website, and turn on "Press send for me" in Settings.
+This page was tested with Qwen2.5-Coder 1.5B and 3B. Models that small handle simple files but
+sometimes get file names wrong, so use the largest one your computer runs well.
 
 ## Signing in
 

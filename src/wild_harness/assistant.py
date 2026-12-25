@@ -67,8 +67,14 @@ class Conversation(QScrollArea):
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setWidget(inner)
+        # Stay at the end while things are added, unless the user scrolls back.
+        self._follow = True
+        bar = self.verticalScrollBar()
+        bar.actionTriggered.connect(lambda _action: setattr(self, "_follow", False))
+        bar.rangeChanged.connect(lambda _low, high: self._follow and bar.setValue(high))
 
     def add(self, widget: QWidget) -> None:
+        self._follow = True
         self.lines.insertWidget(self.lines.count() - 1, widget)
         QTimer.singleShot(30, self, self._to_end)
 

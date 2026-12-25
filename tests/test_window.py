@@ -165,6 +165,23 @@ def test_parts_are_learned_one_after_the_other(make, server, project):
     assert b"<b>" in (project / "a.vhd").read_bytes()
 
 
+def test_a_page_that_formats_messages_and_starts_slowly(make, server, project):
+    w = make("?plain&rich&formatted", busy="")
+    until(lambda: w.report.get("input") == "found")
+    server.replies += [EDIT, "All done."]
+    w.send("Wrap q")
+    until(lambda: w.assistant.approval, 20)
+    assert load_site("fake").reply == "div.from-it"
+    assert "Processing" not in log_text(w)  # not taken for the reply
+    w.resize(1000, 480)
+    until(lambda: not w.assistant.allow_button.visibleRegion().isEmpty())  # scrolled into view
+    w.assistant.allow_button.click()
+    until(lambda: "All done." in log_text(w), 20)
+    for page_text in ("Processing", "TEXT", "tokens", "\u29c9"):
+        assert page_text not in log_text(w)
+    assert b"<b>" in (project / "a.vhd").read_bytes()
+
+
 def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
     w = make()
     teach(w, server)

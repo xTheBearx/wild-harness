@@ -77,7 +77,7 @@ class Agent:
         message = request
         if not self.chat.introduced:
             message = INSTRUCTIONS.format(
-                project=self.project.name, system=platform.system(),
+                system=platform.system(),
                 tools=self._tool_list(limit // 3), request=request,
             )  # fmt: skip
         if len(message) > limit:
@@ -121,7 +121,10 @@ class Agent:
             parts.append(f"Result {number}, {call.name[:60]}:\n{result}")
         if dropped:
             parts.append(f"{len(dropped)} further calls were not run: at most 10 per reply.")
-        parts.append("Continue with more tool calls, or give your final answer.")
+        parts.append(
+            "If the request is now done, say so in a sentence without a tool call. "
+            "If not, carry on."
+        )
         return "\n\n".join(parts)
 
     async def _run(self, call: Call) -> str:

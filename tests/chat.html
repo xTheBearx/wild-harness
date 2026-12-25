@@ -20,19 +20,37 @@ if (q.has("late")) {
     b.onclick = () => { document.getElementById("f").requestSubmit(); b.remove(); }; slot.after(b);
   });
 }
+// ?formatted: like llama.cpp's page. Messages are shown as formatted text, the placeholder is
+// real text in the box, "Processing..." stands in for the reply, and Send turns into Stop.
+const formatted = q.has("formatted"), send = document.querySelector("[type=submit]");
+function hint() {
+  if (!formatted) return;
+  const h = document.createElement("span"); h.contentEditable = "false"; h.textContent = "Type a message..."; box.append(h);
+}
+hint();
+const bar = (text) => { // a code header or a line of counts, which are not part of the reply
+  const d = document.createElement("div"); d.innerHTML = `<span>${text}</span><button type="button">\u29c9</button>`; return d; };
 const log = document.getElementById("log"), stop = document.getElementById("stop");
 function turn(who) { const d = document.createElement("div"); d.className = "turn " + (who === "user" ? "from-me" : "from-it");
   if (!q.has("plain")) d.dataset.role = who;
   const b = document.createElement("div"); b.className = "body"; d.append(b); log.append(d); return b; }
 function render(el, text) { el.replaceChildren(...text.split(/^~~~~$\n?/m).map((t, i) => {
-  const n = document.createElement(i % 2 ? "pre" : "p"); n.textContent = t; return n; })); }
+  const n = document.createElement(i % 2 ? "pre" : "p"); n.textContent = t;
+  if (!formatted || !(i % 2)) return n;
+  const w = document.createElement("div"); w.append(bar("TEXT"), n); return w; }));
+  if (formatted) el.append(bar("30 tokens")); }
 document.getElementById("f").onsubmit = async (ev) => {
   ev.preventDefault(); const text = "value" in box ? box.value : box.innerText;
   if ("value" in box) box.value = ""; else box.textContent = "";
-  turn("user").textContent = text; stop.disabled = false;
+  hint();
+  if (formatted) {
+    const el = turn("user"); render(el, text);
+    const s = document.createElement("button"); s.type = "button"; s.innerHTML = "<span>Stop</span>"; s.id = "stop2"; send?.replaceWith(s);
+  } else { turn("user").textContent = text; stop.disabled = false; }
   const full = await (await fetch("/reply", {method: "POST", body: text})).text();
   const el = turn("assistant");
+  if (formatted) { el.textContent = "Processing..."; await new Promise((r) => setTimeout(r, 4000)); }
   for (let i = 0; i < full.length; i += 25) { render(el, full.slice(0, i + 25)); await new Promise(requestAnimationFrame); }
-  stop.disabled = true;
+  stop.disabled = true; document.getElementById("stop2")?.replaceWith(send);
 };
 </script>

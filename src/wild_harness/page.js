@@ -69,16 +69,33 @@ window.__wh ??= (() => {
     .filter((v) => typeof v === "string").join(" ").toLowerCase();
 
   const SKIP = /stop|cancel|voice|dictat|micro|attach|upload|file|model/;
-  const content = (box) => ("value" in box ? box.value : box.innerText).trim();
+  // Some editors write their placeholder into the box as real text.
+  function content(box) {
+    const text = ("value" in box ? box.value : box.innerText).trim();
+    const hints = [box, ...box.querySelectorAll("*")].flatMap((e) => ["aria-placeholder", "placeholder", "data-placeholder"].map((a) => e.getAttribute(a)?.trim()));
+    const drawn = [...box.querySelectorAll('[contenteditable=false], [class*="placeholder"]')].map((e) => (e.innerText ?? "").trim());
+    return [...hints, ...drawn].includes(text) ? "" : text;
+  }
   function near(box) { // the buttons around the message box
-    let area = box;
-    for (let i = 0; i < 5 && parent(area) && parent(area) !== document.body; i++) area = parent(area);
+    let area = box.closest("form") ?? box;
+    if (area === box)
+      for (let next = parent(box); next && next !== document.body; next = parent(next)) {
+        if (next.getBoundingClientRect().height > Math.max(300, innerHeight / 2)) break; // the page, not the box's frame
+        area = next;
+      }
     return [...area.querySelectorAll("button, [role=button]")].filter((b) => visible(b) && enabled(b));
   }
   // Which buttons are usable while the box is empty. One that joins them once there is text
   // is the send button, even if nothing about it says so.
-  let idle = null;
+  // Once the harness has typed, only typing again updates this, so the stop button shown
+  // during a reply is not taken for one that is always there.
+  let idle = null, typedOnce = false;
   const noteIdle = (box) => { if (!content(box)) idle = new WeakSet(near(box)); };
+
+  // A stop button that was not there before the message was sent: a reply is being written.
+  function writing(box) {
+    return Boolean(box && idle) && near(box).some((b) => !idle.has(b) && /\bstop\b/.test(label(b)) && !/record|listen|dictat|voice/.test(label(b)));
+  }
 
   function detect() {
     const out = {input: "", send: "", reply: ""};
@@ -96,7 +113,7 @@ window.__wh ??= (() => {
         const send = buttons.find((b) => /\b(send|submit|ask)\b|send/.test(label(b))) ?? buttons.find((b) => b.getAttribute("type") === "submit");
         if (send) out.send = control(send);
       }
-      noteIdle(box);
+      if (!typedOnce) noteIdle(box);
       if (!out.send && idle && content(box)) {
         const revealed = near(box).filter((b) => !idle.has(b) && !SKIP.test(label(b))).at(-1);
         if (revealed) out.send = control(revealed);
@@ -114,7 +131,7 @@ window.__wh ??= (() => {
       input: Boolean(first(s.input)),
       send: all(s.send).some(visible),
       sendable: s.send ? all(s.send).some((e) => visible(e) && enabled(e)) : true,
-      busy: all(s.busy).some((e) => visible(e) && enabled(e)),
+      busy: s.busy ? all(s.busy).some((e) => visible(e) && enabled(e)) : writing(first(s.input)),
       blocked: all(s.blocked).some(visible),
       count: found.length,
       text: last ? last.innerText : "",
@@ -123,16 +140,23 @@ window.__wh ??= (() => {
 
   // Finds the reply to a message that was just sent, on a page whose replies are not known
   // yet: the longest text that follows the message inside the conversation.
-  const squash = (t) => (t ?? "").replace(/\s+/g, "");
+  // Pages may format the message (Markdown), so only the letters and digits of its start count.
+  const squash = (t) => (t ?? "").replace(/[^\p{L}\p{N}]+/gu, "");
   function learn(s, message) {
-    const box = first(s.input), needle = squash(message).slice(0, 300);
-    const holds = (e) => {
-      if (e === box || e === layer || !squash(e.innerText).includes(needle)) return false;
-      return !(box && e.contains(box)) || squash(e.innerText).replace(squash(box.innerText), "").includes(needle);
+    const box = first(s.input), sent = squash(message);
+    const start = sent.slice(0, 80), end = sent.slice(-40);
+    const has = (e, parts) => {
+      if (e === box || e === layer) return false;
+      let text = squash(e.innerText);
+      if (box && e.contains(box)) text = text.replace(squash(box.innerText), "");
+      const at = text.indexOf(parts[0]);
+      return at >= 0 && (parts.length === 1 || text.includes(parts[1], at));
     };
-    if (!holds(document.body)) return {sent: false, selector: "", text: ""};
+    // A page may shorten a long message; then its start has to do.
+    const parts = [[start, end], [start]].find((p) => start && has(document.body, p));
+    if (!parts) return {sent: false, selector: "", text: ""};
     let user = document.body;
-    for (let next = user; next; next = [...user.children].findLast(holds)) user = next;
+    for (let next = user; next; next = [...user.children].findLast((e) => has(e, parts))) user = next;
     const wordy = (e) => {
       const buttons = [...e.querySelectorAll("button, [role=button]")].map((b) => squash(b.innerText)).join("");
       return visible(e) && !e.matches("button, [role=button]") && squash(e.innerText).length > buttons.length;
@@ -150,11 +174,37 @@ window.__wh ??= (() => {
     return {sent: true, selector: replies(reply, user), text};
   }
 
+  // The reply without the page's own small print: button rows, code headers, token counts.
+  function said(reply) {
+    const BUTTON = "button, [role=button]", TEXT = "p, pre, li, table, blockquote, h1, h2, h3, h4, h5, h6";
+    const extra = [];
+    const walk = (e) => {
+      for (const c of e.children) {
+        const text = (c.innerText ?? "").trim(), small = c.matches(BUTTON) || (c.querySelector(BUTTON) && text.length <= 60);
+        if (small && !c.matches(TEXT) && !c.querySelector(TEXT) && !c.closest(TEXT)) { if (text) extra.push(text); }
+        else walk(c);
+      }
+    };
+    walk(reply);
+    const full = reply.innerText;
+    let text = full, from = 0;
+    for (const x of extra) {
+      for (let at = text.indexOf(x, from); at >= 0; at = text.indexOf(x, at + 1)) {
+        const end = at + x.length; // only whole lines, never part of a sentence
+        if ((at && text[at - 1] !== "\n") || (end < text.length && text[end] !== "\n")) continue;
+        text = text.slice(0, at) + text.slice(end);
+        from = at;
+        break;
+      }
+    }
+    return text.trim() ? text : full;
+  }
+
   function read(s) {
     const last = all(s.reply).at(-1);
     if (!last) return {text: "", blocks: []};
     const blocks = [...last.querySelectorAll("pre")].filter((p) => !p.parentElement.closest("pre"));
-    return {text: last.innerText, blocks: blocks.map((p) => p.innerText)};
+    return {text: said(last), blocks: blocks.map((p) => p.innerText)};
   }
 
   // The host is checked in the same step as the typing, so a page that has just moved on
@@ -165,6 +215,7 @@ window.__wh ??= (() => {
     const box = allowed(hosts) && first(s.input);
     if (!box) return false;
     noteIdle(box);
+    typedOnce = true;
     box.focus();
     if ("value" in box) {
       const proto = box.localName === "textarea" ? HTMLTextAreaElement : HTMLInputElement;
