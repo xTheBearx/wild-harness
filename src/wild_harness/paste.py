@@ -16,9 +16,6 @@ class PasteDriver(Driver):
     def __init__(self, site: Site) -> None:
         self.site = site
 
-    async def start(self) -> None:
-        pass
-
     async def new_tab(self) -> None:
         pass
 

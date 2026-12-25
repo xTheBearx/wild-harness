@@ -217,7 +217,8 @@ class AssistantPanel(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(11)
-        layout.addLayout(row(label("Assistant", strong=True), None, self.reset))
+        self.website = label(dim=True)  # the chat in use, also while its tab is not in front
+        layout.addLayout(row(label("Assistant", strong=True), self.website, None, self.reset))
         layout.addWidget(self.conversations, 1)
         layout.addWidget(self.notice)
         layout.addLayout(self.tags)

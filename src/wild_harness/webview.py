@@ -80,7 +80,7 @@ class Page(QWebEnginePage):
         text = (
             f"{selection.host().host()} asks for your smart card or certificate.\n"
             "Windows may then ask for your PIN, in a window that can open behind this one.\n\n"
-            "If you cancel, press Retry card on the Browser tab to be asked again."
+            "If you cancel, press Retry card on the browser tab to be asked again."
         )
         name, ok = QInputDialog.getItem(
             self.view, "Sign in with a certificate", text, list(choices), 0, False
@@ -147,8 +147,9 @@ class Page(QWebEnginePage):
 class WebTab(QWebEngineView):
     """One tab of the built-in browser, holding one chat."""
 
-    def __init__(self, profile: QWebEngineProfile, url: str) -> None:
+    def __init__(self, site_name: str, profile: QWebEngineProfile, url: str) -> None:
         super().__init__()
+        self.site_name = site_name
         self.site_page: Page | None = None
         self.driver = EmbeddedDriver(self)
         self.open(profile, url)

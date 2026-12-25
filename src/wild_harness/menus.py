@@ -1,4 +1,4 @@
-"""The menus and buttons of the Code editor tab."""
+"""The icons, and the menus and buttons above the code."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from PySide6.QtGui import QAction, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QFrame, QMenu, QMenuBar, QSizePolicy, QToolBar, QToolButton, QWidget
 
-from .theme import C, row
+from .theme import C, label, row
 
 # Drawn as lines in a square of 24 by 24.
 ICONS = {
@@ -27,6 +27,8 @@ ICONS = {
     "indent": "M4 5h16M12 10h8M12 14h8M4 19h16M4 9l4 3-4 3",
     "unindent": "M4 5h16M12 10h8M12 14h8M4 19h16M8 9l-4 3 4 3",
     "comment": "M4 5h16v11h-9l-4 4v-4H4zM8 9h8M8 12h5",
+    "back": "M10 5l-7 7 7 7M3 12h18",
+    "reload": "M20 12a8 8 0 1 1-2.500-5.800M20 3v5h-5",
     "more": "M6 5l7 7-7 7M13 5l7 7-7 7",
     "wrap": "M4 5h16M4 12h13a3.5 3.5 0 0 1 0 7h-5M15 16l-3 3 3 3M4 19h4",
 }
@@ -91,7 +93,7 @@ class EditBar(QFrame):
                 Entry("save", "Save", "Ctrl+S", pane.save, "unsaved"),
                 Entry("save_all", "Save all", "Ctrl+Shift+S", pane.save_all, "any unsaved"),
                 None,
-                Entry("close", "Close", "Ctrl+W", pane.close_current, "file"),
+                Entry("close", "Close", "Ctrl+W", pane.close_page, "closable"),
             )),
             ("&Edit", (
                 Entry("undo", "Undo", "Ctrl+Z", on("undo"), "undo"),
@@ -145,7 +147,12 @@ class EditBar(QFrame):
         more = self.buttons.findChild(QToolButton, "qt_toolbar_ext_button")
         more.setIcon(icon("more"))  # shown when the window is too narrow for all buttons
         more.setIconSize(QSize(12, 12))
-        self.setLayout(row(self.menus, self.buttons, margins=(6, 3, 6, 3)))
+        self.setLayout(
+            row(
+                self.menus, self.buttons, label("Project", dim=True), pane.projects, pane.browse,
+                margins=(6, 3, 10, 3),
+            )
+        )  # fmt: skip
         self.layout().setStretch(1, 1)
         self.refresh()
 
@@ -167,12 +174,13 @@ class EditBar(QFrame):
 
     def refresh(self) -> None:
         """Grey out what cannot be done now."""
-        pane, tab, file = self.pane, self.pane.tabs.currentWidget(), self.pane.current()
+        pane, tab, file = self.pane, self.pane.view(), self.pane.current()
         selected = bool(tab and tab.textCursor().hasSelection())
         can = {
             "project": pane.root is not None,
             "tab": tab is not None,
             "file": file is not None,
+            "closable": pane.can_close(),
             "unsaved": bool(file and file.dirty),
             "any unsaved": any(e.dirty for e in pane.editors()),
             "undo": bool(file and file.document().isUndoAvailable()),

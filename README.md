@@ -5,10 +5,12 @@ sites give you an AI chat but no way to let it work on your files. wild-harness 
 in its own window, passes messages back and forth, and gives the AI tools: read, search and
 edit project files, run commands, and call MCP servers.
 
-- **Code editor** tab: project files, highlighting for VHDL, Verilog, SystemVerilog, Tcl,
-  ModelSim `.do`, constraints (XDC, SDC, QSF, UCF and others), Python, C, C++, JSON, XML, YAML,
-  INI, Makefiles and memory files. Proposed changes appear here as red and green lines.
-- **Browser** tab: the chat website, with its message box, send button and reply text outlined.
+- **Code** tabs, one for each open file: project files, highlighting for VHDL, Verilog,
+  SystemVerilog, Tcl, ModelSim `.do`, constraints (XDC, SDC, QSF, UCF and others), Python, C, C++,
+  JSON, XML, YAML, INI, Makefiles and memory files. Proposed changes appear here as red and green
+  lines.
+- **Browser** tabs, one for each chat: the website, with its message box, send button and reply
+  text outlined.
 - **Assistant** panel: what you ask, what the AI does, and what needs your approval.
 
 ## Before you use a site
@@ -39,8 +41,8 @@ pip install -e .
 wild-harness
 ```
 
-Choose a project folder and a website at the top, then describe what you want in the Assistant
-panel. Enter sends; Shift+Enter starts a new line.
+Choose a project folder in the toolbar of the code tab and a website in the toolbar of the browser
+tab, then describe what you want in the Assistant panel. Enter sends; Shift+Enter starts a new line.
 
 ## Sending files and code along
 
@@ -80,14 +82,25 @@ approve can do anything you can, so read them first.
 
 ## Chats and tabs
 
-**New chat** (or **+**) opens the website in a new browser tab, and × closes one. Each tab has its
-own conversation in the Assistant panel. Tabs cannot be changed while the AI is working. In a
-separate Edge window, New chat opens a new tab in that window.
+Files and chats share one row of tabs. **+** adds a code window or a browser window with one of
+your websites, × closes a tab, and tabs can be dragged into another order.
+
+- **Code tabs** have the name of their file, with a * while it has unsaved changes. A file you open
+  gets its own tab, or fills the empty code window you are in. All of them show the same project.
+- **Browser tabs** each hold one chat with its own website and its own conversation in the
+  Assistant panel. Choosing another website in a tab starts a new chat there. **New chat** opens
+  the same website in another tab.
+
+The Assistant works in the browser tab you used last, and shows its website at the top. While the
+AI is working you can use the code tabs, but not the other chats. A website in a separate Edge
+window has one browser tab here; New chat then opens a new tab in that Edge window.
+
+Changing the project starts every chat afresh, as the old ones are about other files.
 
 ## Adding a website
 
 Press **Add website...** and give its address (`https://`, or `http://localhost` for a chat page
-on your own computer). Sign in on the Browser tab if needed. The strip above the page shows
+on your own computer). Sign in on the browser tab if needed. The strip above the page shows
 which parts were found:
 
 1. The message box is usually found at once. That is enough to send a first request.
@@ -127,7 +140,7 @@ sometimes get file names wrong, so use the largest one your computer runs well.
 
 ## Signing in
 
-wild-harness never sees or stores passwords, PINs or codes. **Open in**, on the Browser tab,
+wild-harness never sees or stores passwords, PINs or codes. **Open in**, on the browser tab,
 sets where a website is used:
 
 | Open in | What it is | Use it for |

@@ -191,7 +191,7 @@ class Chat:
                 return state
             if not told and time.monotonic() - started > 4:
                 told = True
-                self.ui.hint("Waiting for the message box. Sign in on the Browser tab if needed")
+                self.ui.hint("Waiting for the message box. Sign in on the browser tab if needed")
             await asyncio.sleep(0.4)
 
     async def rest(self) -> None:
@@ -241,7 +241,7 @@ class Chat:
         if "".join(typed.split()) != "".join(text.split()):
             if not typed.strip():
                 raise BrowserError(
-                    "No text arrived in the message box. On the Browser tab, press Pick next to "
+                    "No text arrived in the message box. On the browser tab, press Pick next to "
                     "Message box and click where you would type."
                 )
             raise BrowserError(
@@ -419,7 +419,7 @@ class Chat:
                 idle > self.site.reply_timeout and (now["sent"] or self.site.submit == "auto")
             ):
                 raise BrowserError(
-                    "The reply could not be found on the page. On the Browser tab, press Pick for "
+                    "The reply could not be found on the page. On the browser tab, press Pick for "
                     "the reply text. Then read the latest reply."
                 )
         return None
@@ -444,7 +444,7 @@ class Chat:
             if state["blocked"]:
                 raise BrowserError(
                     "The website is asking for you: a check, an error or a usage limit. Sort it "
-                    "out on the Browser tab."
+                    "out on the browser tab."
                 )
             now = (state["count"], state["text"])
             if not started and now != self._baseline and await self._touched_up(now):
@@ -495,7 +495,7 @@ class Chat:
                 except PageBusy:
                     continue
             if idle > self.site.reply_timeout and (started or self.site.submit == "auto"):
-                raise BrowserError("No reply arrived. Check the Browser tab.")
+                raise BrowserError("No reply arrived. Check the browser tab.")
 
     def accept_current(self) -> None:
         """Make the next wait_reply() take whatever reply is on the page now."""

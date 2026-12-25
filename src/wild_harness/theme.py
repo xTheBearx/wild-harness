@@ -23,6 +23,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
     QToolButton,
     QWidget,
 )
@@ -64,11 +67,12 @@ QComboBox QAbstractItemView, QMenu { background: %(raised)s; border: 1px solid %
 QMenu::item { padding: 6px 20px; } QMenu::item:selected { background: %(select)s; }
 QLineEdit, QSpinBox, QDoubleSpinBox { background: %(raised)s; border: 1px solid %(line)s;
   border-radius: 5px; padding: 5px 8px; selection-background-color: %(select)s; }
-#maintabs { background: %(bg)s; }
-#maintabs::tab { background: transparent; color: %(dim)s; padding: 9px 20px;
-  border: 0; border-bottom: 2px solid transparent; }
-#maintabs::tab:selected { background: transparent; color: %(text)s;
+#maintabs { background: transparent; }
+#maintabs::tab { background: transparent; color: %(dim)s; padding: 9px 12px;
+  border: 0; border-right: 1px solid %(line)s; border-bottom: 2px solid transparent; }
+#maintabs::tab:selected { background: %(bg)s; color: %(text)s;
   border-bottom: 2px solid %(accent)s; }
+#maintabs::tab:disabled { color: %(comment)s; }
 QMenuBar { background: transparent; }
 QMenuBar::item { background: transparent; padding: 5px 9px; border-radius: 4px; }
 QMenuBar::item:selected { background: %(raised)s; }
@@ -88,8 +92,8 @@ QTabBar::tab { background: %(bg)s; color: %(dim)s; padding: 7px 12px;
   border-right: 1px solid %(line)s; }
 QTabBar::tab:selected { background: %(editor)s; color: %(text)s; }
 QTabBar QToolButton { background: %(raised)s; border: 1px solid %(line)s; }
-#tabrow { background: %(panel)s; }
 #close { background: transparent; border: 0; color: %(dim)s; font-size: 15px; padding: 0 4px; }
+#close::menu-indicator { image: none; }
 #close:hover { color: %(text)s; background: %(raised)s; border-radius: 3px; }
 QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid %(dim)s; border-radius: 3px; }
 QCheckBox::indicator:checked { background: %(accent)s; border-color: %(accent)s; }
@@ -223,11 +227,27 @@ class Dot(QWidget):
 
 
 class Combo(QComboBox):
-    """The style sheet removes the platform's arrow, so draw one."""
+    """The style sheet removes the platform's arrow, so draw one. Shortens text that is too long."""
 
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
+    def __init__(self, elide: Qt.TextElideMode = Qt.TextElideMode.ElideRight) -> None:
+        super().__init__()
+        self.elide = elide
+        self.setMinimumContentsLength(12)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.view().setTextElideMode(elide)
+
+    def showPopup(self) -> None:
+        wanted = self.view().sizeHintForColumn(0) + 24
+        self.view().setMinimumWidth(min(max(wanted, self.width()), 700))
+        super().showPopup()
+
+    def paintEvent(self, _event) -> None:
+        painter, option = QStylePainter(self), QStyleOptionComboBox()
+        self.initStyleOption(option)
+        text = self.currentText() or self.placeholderText()
+        option.currentText = self.fontMetrics().elidedText(text, self.elide, self.width() - 42)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor(C["dim"]), 1.6))
         x, y = self.width() - 18, self.height() / 2 - 2

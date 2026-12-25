@@ -60,6 +60,9 @@ def unpack(raw: object) -> object:
 class Driver:
     """What Chat needs from a browser. A frame is named by its host; "" is the page itself."""
 
+    async def start(self) -> None:
+        pass
+
     async def url(self) -> str:
         raise NotImplementedError
 
@@ -134,7 +137,7 @@ def refuse_if_blocked(browser: str) -> None:
 
 
 OTHER_WAYS = (
-    'On the Browser tab, set "Open in" to My everyday Edge (needs an extension) or Copy and paste.'
+    'On the browser tab, set "Open in" to My everyday Edge (needs an extension) or Copy and paste.'
 )
 
 
@@ -226,7 +229,7 @@ class WindowDriver(Driver):
 
     def _page(self):
         if self._closed():
-            raise BrowserError("The browser window was closed. Press Reopen on the Browser tab.")
+            raise BrowserError("The browser window was closed. Press Reopen on the browser tab.")
         pages = self._browser.contexts[0].pages
         # Never go back to an earlier chat's tab while a new one is still loading or signing in.
         if self._tab in pages:

@@ -6,7 +6,7 @@ import html
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QUrl
+from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -14,10 +14,11 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QSplitter,
     QStackedLayout,
-    QTabBar,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -28,14 +29,16 @@ from .assistant import AssistantPanel, ChangesCard
 from .backend import Approval, Backend
 from .chat import LABELS
 from .dialogs import AddSite, Settings
+from .driver import Driver, ExtensionDriver, WindowDriver
 from .editor import EditorPane
+from .menus import icon
+from .paste import PasteDriver
 from .sites import PLACES, Site, SiteError, home, load_site, site_names
-from .theme import Combo, Dot, app_icon, button, close_button, label, panel, row
+from .tabs import Tabs
+from .theme import Combo, Dot, app_icon, button, label, panel, row
 from .tools import Change
-from .ui import clean
 from .webview import Profiles, WebTab
 
-EDITOR, BROWSER = 0, 1
 STATES = {
     "found": ("ok", "Found"),
     "waiting": ("ok", "No reply yet"),
@@ -61,20 +64,42 @@ ELSEWHERE = {
 }
 
 
-class BrowserPane(QWidget):
-    """The website's tabs, with the strip that shows which of its parts are known."""
+DRIVERS = {"edge": WindowDriver, "extension": ExtensionDriver, "copy": PasteDriver}
 
-    def __init__(self) -> None:
+
+class AwayTab(QWidget):
+    """The tab of a chat that is not shown in this window."""
+
+    def __init__(self, site: Site | None) -> None:
         super().__init__()
+        self.site_name = site.name if site else ""
+        self.driver = DRIVERS[site.open_in](site) if site else None
+        words = label(ELSEWHERE[site.open_in] if site else "Choose a website above.", dim=True)
+        words.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column = QVBoxLayout(self)
+        column.addStretch(1)
+        column.addWidget(words)
+        if site and site.open_in == "copy":
+            visit = button("Open the website", lambda: QDesktopServices.openUrl(QUrl(site.url)))
+            column.addWidget(visit, alignment=Qt.AlignmentFlag.AlignCenter)
+        column.addStretch(1)
+
+    def dispose(self) -> None:
+        self.deleteLater()
+
+
+class BrowserPane(QWidget):
+    """The browser windows: each has a tab of its own, holds one chat and has its own website.
+
+    They share the buttons, and the strip that shows which parts of the page are known.
+    """
+
+    def __init__(self, tabs: Tabs) -> None:
+        super().__init__()
+        self.tabs = tabs
         self.profiles = Profiles()
-        self.bar = QTabBar()
-        self.bar.setDrawBase(False)
-        self.bar.setExpanding(False)
-        self.bar.setElideMode(Qt.TextElideMode.ElideRight)
-        self.plus = QToolButton(objectName="close", text="+", toolTip="New chat in a new tab")
-        self.tab_row = QWidget(objectName="tabrow")
-        self.tab_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # the editor is behind it
-        self.tab_row.setLayout(row(self.bar, self.plus, None, spacing=6))
+        self.sites = Combo()
+        self.add = button("Add website...")
         self.address = QLineEdit()
         self.address.returnPressed.connect(self._go)
         keep = self.address.sizePolicy()
@@ -83,9 +108,14 @@ class BrowserPane(QWidget):
         self.place = Combo()
         for key, name in PLACES.items():
             self.place.addItem(name, key)
+        self.place.setMinimumContentsLength(max(map(len, PLACES.values())) - 3)
         self.retry = button("Retry card")
-        self.back = button("Back", lambda: self.web and self.web.back())
-        self.reload = button("Reload", lambda: self.web and self.web.reload())
+        self.back = button("", lambda: self.web and self.web.back())
+        self.reload = button("", lambda: self.web and self.web.reload())
+        for part, name in ((self.back, "Back"), (self.reload, "Reload")):
+            part.setIcon(icon(name.lower()))
+            part.setToolTip(name)
+            part.setAccessibleName(name)
         self.detect = button("Detect again")
         self.outlines = button("Outlines")
         self.outlines.setCheckable(True)
@@ -97,75 +127,70 @@ class BrowserPane(QWidget):
             pick.setCheckable(True)
             self.parts[part] = (light, state, pick)
             strip.append(row(light, label(name, strong=True), state, pick, spacing=7))
-        self.elsewhere = label(dim=True)
-        self.elsewhere.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.visit = button("Open the website")
-        away = QWidget(objectName="centre")
-        away.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # the editor is behind it
-        column = QVBoxLayout(away)
-        column.addStretch(1)
-        column.addWidget(self.elsewhere)
-        column.addWidget(self.visit, alignment=Qt.AlignmentFlag.AlignCenter)
-        column.addStretch(1)
-        views = QWidget()
-        self.views = QStackedLayout(views)
-        self.stack = QStackedLayout()
-        self.stack.addWidget(views)
-        self.stack.addWidget(away)
+        self.views = QStackedWidget(objectName="centre")
+        self.views.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # the editor is behind it
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self.tab_row)
         layout.addWidget(
-            panel("strip", row(self.back, self.reload, self.retry, self.address,
-                               label("Open in", dim=True), self.place, margins=(10, 8, 10, 8)))
+            panel("strip", row(label("Website", dim=True), self.sites, self.add, self.back,
+                               self.reload, self.retry, self.address,
+                               label("Open in", dim=True), self.place, margins=(12, 8, 10, 8)))
         )  # fmt: skip
         self.strip = panel("strip", row(*strip, None, self.outlines, self.detect,
                                         margins=(12, 8, 12, 8), spacing=20))  # fmt: skip
         layout.addWidget(self.strip)
-        layout.addLayout(self.stack, 1)
+        layout.addWidget(self.views, 1)
+
+    def pages(self) -> list[WebTab | AwayTab]:
+        """The browser windows, in the order of their tabs."""
+        return [p for p in self.tabs.pages() if self.views.indexOf(p) >= 0]
+
+    @property
+    def chat(self) -> WebTab | AwayTab | None:
+        """The browser window used last. The assistant works in this one."""
+        return self.views.currentWidget()
 
     @property
     def web(self) -> WebTab | None:
-        return self.views.currentWidget()
+        return self.chat if isinstance(self.chat, WebTab) else None
 
-    def add_tab(self, name: str, url: str, on_close) -> WebTab:
-        """Open a tab and show it, without announcing the change."""
-        tab = WebTab(self.profiles.get(name), url)
-        self.views.addWidget(tab)
-        blocker = QSignalBlocker(self.bar)
-        index = self.bar.addTab("New chat")
-        close = close_button(lambda: on_close(tab), "Close this chat")
-        self.bar.setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
-        self.bar.setCurrentIndex(index)
-        blocker.unblock()
-        tab.titleChanged.connect(lambda title: self._title(tab, title))
-        tab.iconChanged.connect(lambda icon: self.bar.setTabIcon(self.views.indexOf(tab), icon))
-        tab.urlChanged.connect(lambda _url: self.show_address())
-        self.show_tab()
-        return tab
+    def open(self, site: Site | None, on_close, after: QWidget | None = None) -> WebTab | AwayTab:
+        """Add a tab without going to it."""
+        if site and site.open_in == "app":
+            page = WebTab(site.name, self.profiles.get(site.name), site.url)
+            page.titleChanged.connect(lambda title: self.tabs.name(page, title or site.name))
+            page.iconChanged.connect(lambda icon: self.tabs.set_icon(page, icon))
+            page.urlChanged.connect(lambda _url: self.show_address())
+        else:
+            page = AwayTab(site)
+        pages = self.pages()
+        self.views.addWidget(page)
+        self.tabs.add(page, site.name if site else "Browser", on_close,
+                      after or (pages[-1] if pages else None))  # fmt: skip
+        return page
 
-    def remove_tab(self, tab: WebTab) -> None:
-        blocker = QSignalBlocker(self.bar)
-        self.bar.removeTab(self.views.indexOf(tab))
-        self.views.removeWidget(tab)
-        blocker.unblock()
-        tab.dispose()
-        self.show_tab()
+    def remove(self, page: WebTab | AwayTab) -> None:
+        self.tabs.remove(page)
+        self.views.removeWidget(page)
+        if isinstance(page, WebTab):
+            page.blockSignals(True)
+        page.dispose()
 
-    def tabs(self) -> list[WebTab]:
-        return [self.views.widget(i) for i in range(self.views.count())]
-
-    def show_tab(self) -> None:
-        self.views.setCurrentIndex(self.bar.currentIndex())
+    def show_page(self, page: WebTab | AwayTab, place: str) -> None:
+        self.views.setCurrentWidget(page)
+        here = isinstance(page, WebTab)
+        self.sites.setCurrentIndex(self.sites.findText(page.site_name))
+        self.place.setCurrentIndex(self.place.findData(place))
+        self.strip.setVisible(place not in ("copy", ""))
+        self.retry.setVisible(place not in ("copy", ""))
+        self.retry.setText("Retry card" if here else "Reopen")
+        self.retry.setToolTip(
+            "Ask for your smart card or certificate again" if here else "Connect to it again"
+        )
+        for widget in (self.back, self.reload, self.address):
+            widget.setVisible(here)
         self.show_address()
-
-    def _title(self, tab: WebTab, title: str) -> None:
-        index = self.views.indexOf(tab)
-        title = clean(title)
-        short = title if len(title) <= 28 else title[:27] + "\u2026"
-        self.bar.setTabText(index, short.replace("&", "&&"))
-        self.bar.setTabToolTip(index, html.escape(title))
 
     def _go(self) -> None:
         if self.web:
@@ -175,25 +200,9 @@ class BrowserPane(QWidget):
         self.address.setText(self.web.url().toDisplayString() if self.web else "")
         self.address.setCursorPosition(0)
 
-    def set_place(self, place: str) -> None:
-        here = place == "app"
-        self.place.setCurrentIndex(self.place.findData(place))
-        self.stack.setCurrentIndex(0 if here else 1)
-        self.elsewhere.setText(ELSEWHERE.get(place, ""))
-        self.visit.setVisible(place == "copy")
-        self.strip.setVisible(place != "copy")
-        self.tab_row.setVisible(here)
-        self.retry.setVisible(place != "copy")
-        self.retry.setText("Retry card" if here else "Reopen")
-        self.retry.setToolTip(
-            "Ask for your smart card or certificate again" if here else "Connect to it again"
-        )
-        for widget in (self.back, self.reload, self.address):
-            widget.setVisible(here)
-
     def retry_card(self, site: Site) -> None:
         """Open the site's tabs again so that the browser asks for a certificate again."""
-        tabs = self.tabs()
+        tabs = [p for p in self.pages() if isinstance(p, WebTab) and p.site_name == site.name]
         urls = [
             t.url().toString() if t.url().host() in site.hosts and t.title() else site.url
             for t in tabs
@@ -226,16 +235,17 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon())
         self.saved = QSettings(str(home() / "window.ini"), QSettings.Format.IniFormat)
         self.project: Path | None = None
-        self.site: Site | None = None
+        self.known: dict[str, Site] = {}  # the websites that are or were open
         self.report: dict = {}
+        self._chat: WebTab | AwayTab | None = None  # the one the assistant works in
         self._picking = ""
         self._busy = False
-        self._away_talk = None  # the conversation when the site is not in this window
         self._copied = ""  # the message the user is to paste into the website
 
         self.backend = Backend()
-        self.editor = EditorPane()
-        self.browser = BrowserPane()
+        self.tabs = Tabs()
+        self.editor = EditorPane(self.tabs)
+        self.browser = BrowserPane(self.tabs)
         self.assistant = AssistantPanel()
         self._build()
         self._connect()
@@ -250,32 +260,23 @@ class MainWindow(QMainWindow):
             self.open_project(project)
         self._fill_projects()
         self._fill_sites()
-        wanted = self.saved.value("site", "duck")
-        self.open_site(wanted if wanted in site_names() else "duck")
+        self._open_first()
         self.assistant.ask.setFocus()
+
+    @property
+    def site(self) -> Site | None:
+        """The website of the chat in use."""
+        return self.known.get(self._chat.site_name) if self._chat else None
 
     # --- layout -----------------------------------------------------------------------
 
     def _build(self) -> None:
-        self.projects = Combo()
-        self.projects.setMinimumWidth(230)
-        self.projects.setPlaceholderText("Choose a project folder")
-        self.browse = button("Browse...", self.browse_project)
-        self.sites = Combo()
-        self.sites.setMinimumWidth(170)
-        self.add = button("Add website...", self.add_site)
+        self.plus = QToolButton(objectName="close", text="+", toolTip="Add a window")
+        self.plus.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.kinds = QMenu(self.plus)
+        self.plus.setMenu(self.kinds)
         self.settings = button("Settings", self.open_settings)
-        bar = row(
-            label("Project", dim=True), self.projects, self.browse, label("  "),
-            label("Website", dim=True), self.sites, self.add, None, self.settings,
-            margins=(14, 9, 14, 9),
-        )  # fmt: skip
-
-        self.tabs = QTabBar(objectName="maintabs")
-        self.tabs.setDrawBase(False)
-        self.tabs.setExpanding(False)
-        self.tabs.addTab("Code editor")
-        self.tabs.addTab("Browser")
+        top = panel("bar", row(self.tabs, self.plus, None, self.settings, margins=(0, 0, 10, 0)))
         # Both panes stay "visible", one covering the other. A browser that is really hidden
         # stops drawing, and many chat sites then stop writing their reply.
         self.panes = QStackedLayout()
@@ -288,7 +289,7 @@ class MainWindow(QMainWindow):
         column = QVBoxLayout(left)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
-        column.addWidget(self.tabs)
+        column.addWidget(top)
         column.addLayout(self.panes, 1)
         self.editor.raise_()  # the last one added starts on top
 
@@ -307,7 +308,6 @@ class MainWindow(QMainWindow):
         whole = QVBoxLayout(root)
         whole.setContentsMargins(0, 0, 0, 0)
         whole.setSpacing(0)
-        whole.addWidget(panel("bar", bar))
         whole.addWidget(splitter, 1)
         whole.addWidget(
             panel("status", row(self.light, self.status, None, self.place, margins=(14, 5, 14, 5)))
@@ -315,23 +315,26 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
     def _connect(self) -> None:
-        self.tabs.currentChanged.connect(self._tab)
-        self.projects.activated.connect(lambda i: self.switch_project(self.projects.itemData(i)))
-        self.sites.activated.connect(lambda i: self.open_site(self.sites.itemText(i)))
-        self.editor.changed.connect(self._show_place)
-        self.editor.attach.connect(self.assistant.add_part)
+        editor, browser, backend = self.editor, self.browser, self.backend
+        self.tabs.chosen.connect(self._chosen)
+        self.kinds.aboutToShow.connect(self._list_kinds)
+        editor.projects.activated.connect(
+            lambda i: self.switch_project(editor.projects.itemData(i))
+        )
+        editor.browse.clicked.connect(self.browse_project)
+        editor.changed.connect(self._show_place)
+        editor.attach.connect(self.assistant.add_part)
 
-        browser, backend, panel_ = self.browser, self.backend, self.assistant
-        browser.bar.currentChanged.connect(self._tab_changed)
-        browser.plus.clicked.connect(self.new_chat)
+        browser.sites.activated.connect(self._site_chosen)
+        browser.add.clicked.connect(self.add_site)
         browser.place.activated.connect(self._move_site)
         browser.retry.clicked.connect(self._retry)
-        browser.visit.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.site.url)))
         browser.detect.clicked.connect(backend.detect_again)
         browser.outlines.toggled.connect(backend.set_outlines)
         for part, (_, _, pick) in browser.parts.items():
             pick.clicked.connect(lambda _=False, part=part: self._pick(part))
 
+        panel_ = self.assistant
         panel_.send.connect(self.send)
         panel_.stop.connect(backend.stop)
         panel_.switch.connect(self._undo)
@@ -371,10 +374,32 @@ class MainWindow(QMainWindow):
         elif self.editor.find_bar.isAncestorOf(QApplication.focusWidget()):
             self.editor.hide_find()
 
-    def _tab(self, index: int) -> None:
-        self.panes.setCurrentIndex(index)
-        self.editor.bar.menus.setEnabled(index == EDITOR)  # so Alt+F does not reach it
+    # --- tabs -------------------------------------------------------------------------
+
+    def _chosen(self, page: QWidget) -> None:
+        chat = page in self.browser.pages()
+        self.panes.setCurrentWidget(self.browser if chat else self.editor)
+        self.editor.bar.menus.setEnabled(not chat)  # so Alt+F does not reach it
+        if chat:
+            self._use_chat(page)
         self._show_place()
+
+    def show_code(self) -> None:
+        self.tabs.choose(self.tabs.latest(self.editor.pages()))
+
+    def show_chat(self) -> None:
+        self.tabs.choose(self._chat)
+
+    def _list_kinds(self) -> None:
+        """What the + next to the tabs can add."""
+        self.kinds.clear()
+        self.kinds.addAction("Code window", lambda: self.tabs.choose(self.editor.new_window()))
+        self.kinds.addSeparator()
+        for name in site_names():
+            action = self.kinds.addAction(
+                f"Browser window: {name}", lambda name=name: self.add_browser(name)
+            )
+            action.setEnabled(not self._busy)
 
     def _say(self, text: str, color: str = "accent") -> None:
         self.status.setText(text)
@@ -382,7 +407,7 @@ class MainWindow(QMainWindow):
 
     def _show_place(self) -> None:
         editor = self.editor.current()
-        if self.tabs.currentIndex() == BROWSER or not editor:
+        if self.panes.currentWidget() is self.browser or not editor:
             self.place.setText("")
             return
         cursor = editor.textCursor()
@@ -392,7 +417,7 @@ class MainWindow(QMainWindow):
             f"{editor.language.name}     {editor.encoding.upper()}     {ending}"
         )
 
-    # --- project and website ----------------------------------------------------------
+    # --- project ----------------------------------------------------------------------
 
     def recent(self) -> list[str]:
         value = self.saved.value("projects") or []
@@ -400,12 +425,12 @@ class MainWindow(QMainWindow):
         return [p for p in value if Path(p).is_dir()]
 
     def _fill_projects(self) -> None:
-        self.projects.clear()
+        projects = self.editor.projects
+        projects.clear()
         for path in self.recent():
-            self.projects.addItem(path, Path(path))
-        self.projects.setCurrentIndex(
-            self.projects.findText(str(self.project)) if self.project else -1
-        )
+            projects.addItem(path, Path(path))
+        projects.setCurrentIndex(projects.findText(str(self.project)) if self.project else -1)
+        projects.setToolTip(html.escape(str(self.project or "")))
 
     def browse_project(self) -> None:
         start = str(self.project or Path.home())
@@ -417,8 +442,9 @@ class MainWindow(QMainWindow):
         if folder != self.project and self.editor.settle_unsaved("The project is about to change."):
             self.editor.close_all()
             self.open_project(folder)
-            if self.site:
-                self.open_site(self.site.name)  # the old conversation is about the old project
+            # The conversations so far are about the old project.
+            for name in {p.site_name for p in self.browser.pages()}:
+                self.reopen(name)
         self._fill_projects()
 
     def open_project(self, folder: Path) -> None:
@@ -430,116 +456,193 @@ class MainWindow(QMainWindow):
         self._fill_projects()
         self._check()
 
-    def _fill_sites(self) -> None:
-        self.sites.clear()
-        self.sites.addItems(site_names())
+    # --- browser windows: each one is a chat with its own conversation ----------------
 
-    def open_site(self, name: str) -> None:
+    def _fill_sites(self) -> None:
+        sites = self.browser.sites
+        sites.clear()
+        sites.addItems(site_names())
+        sites.setCurrentIndex(sites.findText(self._chat.site_name) if self._chat else -1)
+
+    def _open_first(self) -> None:
+        """Open the website used last. If its file is broken, open another one."""
+        problems, site = [], None
+        for name in dict.fromkeys([self.saved.value("site", "duck"), "duck", *site_names()]):
+            try:
+                site = load_site(name) if name in site_names() else None
+            except SiteError as e:
+                problems.append(str(e))
+            if site:
+                break
+        self._use_chat(self._open(site))
+        for problem in problems:
+            self.assistant.add_problem(problem, False)
+
+    def _open(self, site: Site | None, after: QWidget | None = None) -> WebTab | AwayTab:
+        if site:
+            self.known[site.name] = site
+        page = self.browser.open(site, self.close_chat, after)
+        page.conversation = self.assistant.open_conversation()
+        if self._chat:
+            self.assistant.show_conversation(self._chat.conversation)
+        return page
+
+    def _use_chat(self, page: WebTab | AwayTab) -> None:
+        """Let the assistant work in this chat."""
+        if page is self._chat:
+            return
+        self._chat, self.report = page, {}
+        site = self.site
+        self.browser.show_page(page, site.open_in if site else "")
+        self.assistant.show_conversation(page.conversation)
+        self.assistant.website.setText(page.site_name)
+        if site:
+            self.saved.setValue("site", site.name)
+        self.backend.set_site(site, page.driver)
+        self._check()
+
+    def _load(self, name: str) -> Site | None:
         try:
-            self.site = load_site(name)
+            return load_site(name)
         except SiteError as e:
             self.assistant.add_problem(str(e), False)
-            return
-        self.saved.setValue("site", name)
-        self.sites.setCurrentText(name)
-        for tab in self.browser.tabs():
-            self._drop_tab(tab)
-        if self._away_talk:
-            self.assistant.close_conversation(self._away_talk)
-            self._away_talk = None
-        self.browser.set_place(self.site.open_in)
-        if self.site.open_in != "app":
-            self._away_talk = self.assistant.open_conversation()
-            self.report = {}
-            self.backend.set_site(self.site, None)
-            self._check()
-        else:
-            self._add_tab()
+            return None
 
-    # --- browser tabs: each one is a chat with its own conversation -------------------
+    def _away(self, name: str) -> AwayTab | None:
+        """The tab of a website outside this window. There is one, as it has one window."""
+        pages = (p for p in self.browser.pages() if isinstance(p, AwayTab) and p.site_name)
+        return next((p for p in pages if p.site_name == name), None)
+
+    def _replace(self, old: WebTab | AwayTab, site: Site) -> None:
+        """Start a new chat in the place of another."""
+        used, front = old is self._chat, old is self.tabs.page()
+        self.backend.forget(old.driver)  # first, as two windows cannot share a profile
+        new = self._open(site, after=old)
+        if front:
+            self.tabs.choose(new)
+        elif used:
+            self._use_chat(new)
+        self._drop(old)
+
+    def _drop(self, page: WebTab | AwayTab) -> None:
+        self.assistant.close_conversation(page.conversation)
+        self.browser.remove(page)
+
+    def open_site(self, name: str) -> None:
+        """Start a chat with a website in the browser window used last."""
+        if self._busy:
+            return
+        if (away := self._away(name)) and away is not self._chat:
+            self._go_to(away)
+        elif site := self._load(name):
+            self._replace(self._chat, site)
+        self._fill_sites()
+
+    def _go_to(self, page: WebTab | AwayTab) -> None:
+        """Go to a browser window, or only use it if a code window is in front."""
+        if self.tabs.page() in self.browser.pages():
+            self.tabs.choose(page)
+        else:
+            self._use_chat(page)
+
+    def _site_chosen(self, index: int) -> None:
+        name = self.browser.sites.itemText(index)
+        if name != self._chat.site_name:
+            self.open_site(name)
+
+    def reopen(self, name: str) -> None:
+        """Close all chats with a website and start one afresh."""
+        pages = [p for p in self.browser.pages() if p.site_name == name]
+        if not pages or not (site := self._load(name)):
+            return
+        keep = self._chat if self._chat in pages else pages[-1]
+        for page in pages:
+            if page is not keep:
+                self.backend.forget(page.driver)
+                self._drop(page)
+        self._replace(keep, site)
 
     def new_chat(self) -> None:
         if self._busy or not self.site:
             return
-        if self.site.open_in != "app":
-            self.assistant.close_conversation(self._away_talk)
-            self._away_talk = self.assistant.open_conversation()
+        if away := self._away(self.site.name):
+            old, away.conversation = away.conversation, self.assistant.open_conversation()
+            self.assistant.close_conversation(old)
             self._working(True)
             self.backend.new_window_tab()
         else:
-            self._add_tab()
+            self._go_to(self._open(self.site))
 
-    def _add_tab(self) -> None:
-        tab = self.browser.add_tab(self.site.name, self.site.url, self.close_chat)
-        tab.conversation = self.assistant.open_conversation()
-        self._tab_changed()
-
-    def _tab_changed(self, _index: int = 0) -> None:
-        self.browser.show_tab()
-        if tab := self.browser.web:
-            self.assistant.show_conversation(tab.conversation)
-            self.report = {}
-            self.backend.set_site(self.site, tab.driver)
-            self._check()
-
-    def close_chat(self, tab: WebTab) -> None:
+    def add_browser(self, name: str) -> None:
+        """Add a browser window and go to it."""
         if self._busy:
             return
-        current = tab is self.browser.web
-        self._drop_tab(tab)
-        if not self.browser.tabs():
-            self._add_tab()
-        elif current:
-            self._tab_changed()
+        self._fill_sites()
+        if away := self._away(name):
+            self.tabs.choose(away)
+            self.new_chat()
+        elif site := self._load(name):
+            self.tabs.choose(self._open(site))
 
-    def _drop_tab(self, tab: WebTab) -> None:
-        self.backend.forget(tab.driver)
-        self.assistant.close_conversation(tab.conversation)
-        self.browser.remove_tab(tab)
+    def close_chat(self, page: WebTab | AwayTab) -> None:
+        if self._busy:
+            return
+        rest = [p for p in self.browser.pages() if p is not page]
+        if not rest:
+            if self.site:  # the assistant always has a chat
+                self._replace(page, self.site)
+            return
+        after = self.tabs.latest(rest)
+        self.backend.forget(page.driver)
+        if page is self.tabs.page():
+            self.tabs.choose(after)
+        elif page is self._chat:
+            self._use_chat(after)
+        self._drop(page)
 
     def add_site(self) -> None:
         dialog = AddSite(self)
         if dialog.exec():
-            self._fill_sites()
-            self.open_site(dialog.site.name)
-            self.tabs.setCurrentIndex(BROWSER)
+            self.add_browser(dialog.site.name)
 
     def open_settings(self) -> None:
-        if not self.site:
+        if not (site := self.site):
             return
-        dialog = Settings(self, self.site)
+        dialog = Settings(self, site)
         if dialog.exec():
-            moved = dialog.site.url != self.site.url
-            self.site = dialog.site
-            if moved:
-                self.open_site(self.site.name)
+            self.known[site.name] = dialog.site
+            if dialog.site.url != site.url:
+                self.reopen(site.name)
             else:
-                self.backend.update_site(self.site)
+                self.backend.update_site(dialog.site)
             if dialog.mcp_changed:
                 self.backend.reload_servers()
 
     def _move_site(self) -> None:
-        place = self.browser.place.currentData()
-        if self.site and place != self.site.open_in:
-            self.site.open_in = place
-            self.site.save()
-            self.open_site(self.site.name)
+        place, site = self.browser.place.currentData(), self.site
+        if site and place != site.open_in:
+            site.open_in = place
+            site.save()
+            self.reopen(site.name)
 
     def _retry(self) -> None:
         if not self.site:
             return
-        if self.site.open_in == "app":
+        if self.browser.web:
             self.browser.retry_card(self.site)
-            self._tab_changed()
+            page, self._chat = self._chat, None
+            self._use_chat(page)
         else:
-            self.open_site(self.site.name)
+            self.reopen(self.site.name)
 
     def _site_found(self, site: Site) -> None:
-        if self.site and site.name == self.site.name:
-            self.site = site
+        if site.name in self.known:
+            self.known[site.name] = site
             site.save()
 
-    def _surveyed(self, report: dict) -> None:
+    def _surveyed(self, driver: Driver, report: dict) -> None:
+        if not self._chat or driver is not self._chat.driver:
+            return  # it was on its way while the user went to another tab
         if report.get("closed"):
             self.report = {}
         elif not report.get("loading"):
@@ -552,6 +655,8 @@ class MainWindow(QMainWindow):
         problem, r = "", self.report
         if not self.project:
             problem = "Choose a project folder first."
+        elif not self.site:
+            problem = "Choose a website first."
         elif not r:
             problem = "Waiting for the website."
         elif not r["on_site"]:
@@ -561,12 +666,12 @@ class MainWindow(QMainWindow):
             )
             if self.site.open_in == "app" and r["host"].endswith("microsoftonline.com"):
                 problem += (
-                    ' For a work account, set "Open in" on the Browser tab to Separate Edge '
+                    ' For a work account, set "Open in" on the browser tab to Separate Edge '
                     "window: this window cannot show that the PC is your company's."
                 )
         elif r["input"] != "found":
             problem = (
-                "The message box was not found. Sign in on the Browser tab if needed, or press "
+                "The message box was not found. Sign in on the browser tab if needed, or press "
                 "Pick there and click the box."
             )
         self.assistant.set_problem(problem)
@@ -615,9 +720,11 @@ class MainWindow(QMainWindow):
     def _working(self, busy: bool) -> None:
         self._busy = busy
         self.assistant.set_busy(busy)
-        for widget in (self.projects, self.browse, self.sites, self.add, self.settings,
-                       self.browser.place, self.browser.retry, self.browser.tab_row):  # fmt: skip
+        editor, browser = self.editor, self.browser
+        for widget in (editor.projects, editor.browse, browser.sites, browser.add, browser.place,
+                       browser.retry, self.settings):  # fmt: skip
             widget.setEnabled(not busy)
+        self.tabs.lock(p for p in browser.pages() if busy and p is not self._chat)
         self.editor.reload_unchanged()
         if busy:
             self._say("Waiting for the AI")
@@ -633,7 +740,6 @@ class MainWindow(QMainWindow):
         if approval.change:
             view = self.editor.show_diff(*approval.change)
             summary = f"{view.added} added, {view.removed} removed. Shown in the editor."
-            self.tabs.setCurrentIndex(EDITOR)
         self.assistant.show_approval(approval, summary)
         self._say("Waiting for your approval")
 
@@ -701,7 +807,7 @@ class MainWindow(QMainWindow):
     def _press_send(self, wanted: bool) -> None:
         self.assistant.show_press_send(wanted)
         if wanted:
-            self.tabs.setCurrentIndex(BROWSER)
+            self.show_chat()
             self._say("Waiting for you to press send on the page")
         else:
             self._say("Waiting for the AI")
@@ -749,7 +855,8 @@ class MainWindow(QMainWindow):
         self.saved.setValue("geometry", self.saveGeometry())
         self.saved.sync()
         self.backend.close()
-        for tab in self.browser.tabs():
-            self.browser.remove_tab(tab)
+        self.tabs.blockSignals(True)
+        for page in self.browser.pages():
+            self.browser.remove(page)
         self.browser.profiles.dispose()
         event.accept()

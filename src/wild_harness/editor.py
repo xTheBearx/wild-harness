@@ -26,8 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QSplitter,
-    QTabBar,
-    QTabWidget,
+    QStackedWidget,
     QTextEdit,
     QTreeView,
     QVBoxLayout,
@@ -37,7 +36,8 @@ from PySide6.QtWidgets import (
 from .attach import Part
 from .highlight import Highlighter, language_for
 from .menus import EditBar
-from .theme import C, badge, button, close_button, code_font, label, panel, row
+from .tabs import Tabs
+from .theme import C, Combo, badge, button, code_font, label, panel, row
 from .tools import decode
 from .ui import clean
 
@@ -341,11 +341,23 @@ class Icons(QFileIconProvider):
         return QIcon()  # folders have an arrow already
 
 
+class Blank(QWidget):
+    """A code window with no file in it yet."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.words = label(dim=True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.words, alignment=Qt.AlignmentFlag.AlignCenter)
+
+
 class EditorPane(QWidget):
+    """The code windows: each has a tab of its own, and they share the file list and buttons."""
+
     changed = Signal()  # the current file, its position or its saved state changed
     attach = Signal(object)  # a Part to send along with the next request
 
-    def __init__(self) -> None:
+    def __init__(self, tabs: Tabs | None = None) -> None:
         super().__init__()
         self.root: Path | None = None
         self.diff: DiffView | None = None
@@ -365,12 +377,13 @@ class EditorPane(QWidget):
         self.tree.activated.connect(self._open_index)
         self.tree.clicked.connect(self._open_index)
 
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.tabBar().setDrawBase(False)
-        self.tabs.setMovable(True)
-        self.tabs.setIconSize(QSize(34, 16))
-        self.tabs.currentChanged.connect(lambda *_: self.changed.emit())
+        self.projects = Combo(Qt.TextElideMode.ElideLeft)  # the end of a path says most
+        self.projects.setPlaceholderText("Choose a project folder")
+        self.browse = button("Browse...")
+
+        self.tabs = tabs or Tabs()
+        self.tabs.chosen.connect(self._chosen)
+        self.views = QStackedWidget()
 
         self.find_box, self.replace_box = QLineEdit(), QLineEdit()
         self.find_box.setPlaceholderText("Find")
@@ -411,7 +424,7 @@ class EditorPane(QWidget):
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(0)
         right.addWidget(self.find_bar)
-        right.addWidget(self.tabs, 1)
+        right.addWidget(self.views, 1)
         side = QWidget()
         side.setLayout(right)
         splitter = QSplitter()
@@ -427,12 +440,14 @@ class EditorPane(QWidget):
         outer.setSpacing(0)
         outer.addWidget(self.bar)
         outer.addWidget(splitter, 1)
+        self.new_window()
 
     # --- project ----------------------------------------------------------------------
 
     def set_project(self, root: Path) -> None:
         self.root = root
         self.bar.refresh()
+        self._tidy()
         self.model.setRootPath(str(root))
         self.tree.setModel(self.model)
         self.tree.setRootIndex(self.model.index(str(root)))
@@ -499,13 +514,63 @@ class EditorPane(QWidget):
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.exec()
 
+    def pages(self) -> list[QWidget]:
+        """The code windows, in the order of their tabs."""
+        return [p for p in self.tabs.pages() if self.views.indexOf(p) >= 0]
+
     def editors(self) -> list[FileEditor]:
-        tabs = (self.tabs.widget(i) for i in range(self.tabs.count()))
-        return [t for t in tabs if isinstance(t, FileEditor)]
+        return [p for p in self.pages() if isinstance(p, FileEditor)]
+
+    def view(self) -> CodeView | None:
+        """The file or proposed change in the code window used last."""
+        page = self.views.currentWidget()
+        return page if isinstance(page, CodeView) else None
 
     def current(self) -> FileEditor | None:
-        widget = self.tabs.currentWidget()
-        return widget if isinstance(widget, FileEditor) else None
+        page = self.view()
+        return page if isinstance(page, FileEditor) else None
+
+    def _chosen(self, page: QWidget) -> None:
+        if self.views.indexOf(page) >= 0:
+            self.views.setCurrentWidget(page)
+            self.changed.emit()
+
+    def _add(self, page: QWidget, name: str, on_close, after: QWidget | None = None) -> None:
+        self.views.addWidget(page)
+        pages = self.pages()
+        self.tabs.add(page, name, on_close, after or (pages[-1] if pages else None))
+        self._tidy()
+
+    def _remove(self, page: QWidget) -> None:
+        """Close a code window. There is always one left."""
+        if self.pages() == [page]:
+            self.new_window()
+        rest = self.tabs.latest(p for p in self.pages() if p is not page)
+        if self.tabs.page() is page:
+            self.tabs.choose(rest)
+        elif self.views.currentWidget() is page:
+            self.views.setCurrentWidget(rest)
+        self.tabs.remove(page)
+        self.views.removeWidget(page)
+        page.deleteLater()
+        self._tidy()
+        self.changed.emit()
+
+    def _tidy(self) -> None:
+        for page in (pages := self.pages()):
+            if isinstance(page, Blank):
+                self.tabs.closer(page).setVisible(len(pages) > 1)
+                page.words.setText(
+                    "Click a file in the list to open it here."
+                    if self.root
+                    else "Choose a project folder above."
+                )
+
+    def new_window(self) -> Blank:
+        """Add an empty code window. The next file that is opened there goes into it."""
+        page = Blank()
+        self._add(page, "Code", self.close_page)
+        return page
 
     def editor_for(self, path: Path) -> FileEditor | None:
         return next((e for e in self.editors() if e.path == path), None)
@@ -519,10 +584,9 @@ class EditorPane(QWidget):
             except OSError as e:
                 self.warn(f"{path.name}: {e}")
                 return
-            index = self.tabs.addTab(editor, badge(path.suffix, editor.language.key), "")
-            self.tabs.setTabToolTip(index, str(path).replace("<", "&lt;"))
-            close = close_button(lambda: self.close_tab(self.tabs.indexOf(editor)))
-            self.tabs.tabBar().setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
+            here = self.views.currentWidget()
+            self._add(editor, path.name, self.close_page, here)
+            self.tabs.set_icon(editor, badge(path.suffix, editor.language.key))
             editor.document().modificationChanged.connect(lambda *_: self._title(editor))
             editor.cursorPositionChanged.connect(self.changed.emit)
             editor.selectionChanged.connect(self.bar.refresh)
@@ -532,12 +596,14 @@ class EditorPane(QWidget):
             editor.customContextMenuRequested.connect(lambda at: self._right_click(editor, at))
             self._wrap(editor)
             self._title(editor)
-        self.tabs.setCurrentWidget(editor)
+            self.tabs.choose(editor)
+            if isinstance(here, Blank):
+                self._remove(here)
+        self.tabs.choose(editor)
         editor.setFocus()
 
     def _title(self, editor: FileEditor) -> None:
-        name = editor.path.name.replace("&", "&&")
-        self.tabs.setTabText(self.tabs.indexOf(editor), name + (" *" if editor.dirty else ""))
+        self.tabs.name(editor, editor.path.name + (" *" if editor.dirty else ""), str(editor.path))
         self.changed.emit()
 
     def save(self, editor: FileEditor | None = None) -> bool:
@@ -585,21 +651,27 @@ class EditorPane(QWidget):
             return self.save_all()
         return choice == kinds.Discard
 
-    def close_tab(self, index: int) -> None:
-        widget = self.tabs.widget(index)
-        if widget is None or widget is self.diff:
+    def can_close(self) -> bool:
+        page = self.views.currentWidget()
+        return page is not self.diff and (len(self.pages()) > 1 or not isinstance(page, Blank))
+
+    def close_page(self, page: QWidget | None = None) -> None:
+        page = page or self.views.currentWidget()
+        if page is self.diff:
             return  # a proposed change closes when it is answered
-        if widget.dirty and not self.confirm(
-            f"Close {widget.path.name} and lose its unsaved changes?", "Close without saving"
+        if (
+            isinstance(page, FileEditor)
+            and page.dirty
+            and not self.confirm(
+                f"Close {page.path.name} and lose its unsaved changes?", "Close without saving"
+            )
         ):
             return
-        self.tabs.removeTab(index)
-        widget.deleteLater()
+        self._remove(page)
 
     def close_all(self) -> None:
-        for editor in self.editors():
-            self.tabs.removeTab(self.tabs.indexOf(editor))
-            editor.deleteLater()
+        for page in self.pages():
+            self._remove(page)
 
     def reload_unchanged(self) -> None:
         """Show what is on disk now, except in files with unsaved changes."""
@@ -617,7 +689,7 @@ class EditorPane(QWidget):
             if path.exists():
                 self.reload_unchanged()
             else:
-                self.close_tab(self.tabs.indexOf(editor))
+                self._remove(editor)
 
     # --- proposed changes -------------------------------------------------------------
 
@@ -626,19 +698,17 @@ class EditorPane(QWidget):
         self.diff = DiffView(path, before, after)
         self.diff.selectionChanged.connect(self.bar.refresh)
         self._wrap(self.diff)
-        editor = self.editor_for(path)
-        index = self.tabs.indexOf(editor) + 1 if editor else self.tabs.count()
-        name = clean(path.name).replace("&", "&&")
-        icon = badge(path.suffix, self.diff.language.key)
-        self.tabs.insertTab(index, self.diff, icon, f"{name} (proposed)")
-        self.tabs.setCurrentWidget(self.diff)
+        self._add(self.diff, f"{path.name} (proposed)", None, self.editor_for(path))
+        self.tabs.set_icon(self.diff, badge(path.suffix, self.diff.language.key))
+        self.tabs.choose(self.diff)
         return self.diff
 
     def close_diff(self) -> None:
-        if self.diff:
-            self.tabs.removeTab(self.tabs.indexOf(self.diff))
-            self.diff.deleteLater()
+        if diff := self.diff:
+            if self.tabs.page() is diff and (editor := self.editor_for(diff.path)):
+                self.tabs.choose(editor)
             self.diff = None
+            self._remove(diff)
 
     # --- editing ----------------------------------------------------------------------
 
@@ -646,7 +716,7 @@ class EditorPane(QWidget):
         """A function that does something with the file that is open."""
 
         def act() -> None:
-            tab = self.tabs.currentWidget()
+            tab = self.view()
             if hasattr(tab, name):
                 getattr(tab, name)()
                 tab.setFocus()
@@ -662,9 +732,6 @@ class EditorPane(QWidget):
         menu.exec(editor.viewport().mapToGlobal(at))
         menu.deleteLater()
 
-    def close_current(self) -> None:
-        self.close_tab(self.tabs.currentIndex())
-
     def _wrap(self, view: CodeView) -> None:
         modes = QPlainTextEdit.LineWrapMode
         view.setLineWrapMode(modes.WidgetWidth if self.wrap else modes.NoWrap)
@@ -672,11 +739,12 @@ class EditorPane(QWidget):
     def toggle_wrap(self) -> None:
         self.wrap = not self.wrap
         self.bar.actions_["wrap"].setChecked(self.wrap)
-        for i in range(self.tabs.count()):
-            self._wrap(self.tabs.widget(i))
+        for page in self.pages():
+            if isinstance(page, CodeView):
+                self._wrap(page)
 
     def go_to_line(self) -> None:
-        if tab := self.tabs.currentWidget():
+        if tab := self.view():
             now, last = tab.textCursor().blockNumber() + 1, tab.blockCount()
             line, ok = QInputDialog.getInt(self, "Go to line", f"Line, 1 to {last}:", now, 1, last)
             if ok:
@@ -693,7 +761,7 @@ class EditorPane(QWidget):
         self.find_bar.show()
         self.replace_row.setVisible(replace)
         self.found.setText("")
-        tab = self.tabs.currentWidget()
+        tab = self.view()
         if tab and "\u2029" not in (text := tab.textCursor().selectedText()) and text:
             self.find_box.setText(text)
         self.find_box.setFocus()
@@ -704,7 +772,7 @@ class EditorPane(QWidget):
 
     def hide_find(self) -> None:
         self.find_bar.hide()
-        if tab := self.tabs.currentWidget():
+        if tab := self.view():
             tab.setFocus()
 
     def _sought(self) -> QRegularExpression:
@@ -724,7 +792,7 @@ class EditorPane(QWidget):
         return QTextDocument.FindFlag.FindCaseSensitively if case else QTextDocument.FindFlag(0)
 
     def find(self, back: bool = False) -> None:
-        tab = self.tabs.currentWidget()
+        tab = self.view()
         if not tab or not self.find_box.text():
             return
         sought, flags = self._sought(), self._flags()

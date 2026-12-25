@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QTabBar
+from PySide6.QtWidgets import QApplication
 
 from wild_harness import window as window_module
 from wild_harness.assistant import ChangesCard
@@ -20,8 +20,8 @@ from wild_harness.dialogs import AddSite, Settings
 from wild_harness.editor import EditorPane, FileEditor
 from wild_harness.protocol import ATTACHED
 from wild_harness.sites import Site, load_site
-from wild_harness.theme import C, app_icon, apply
-from wild_harness.window import BROWSER, EDITOR, MainWindow
+from wild_harness.theme import app_icon, apply
+from wild_harness.window import MainWindow
 
 EDIT = """Changing it.
 ~~~~
@@ -122,8 +122,8 @@ def test_only_the_chosen_tab_is_on_top(make):
     w = make()
     spin(0.3)
     middle = w.editor.mapTo(w, w.editor.rect().center())
-    for index, pane in ((EDITOR, w.editor), (BROWSER, w.browser), (EDITOR, w.editor)):
-        w.tabs.setCurrentIndex(index)
+    for show, pane in ((w.show_code, w.editor), (w.show_chat, w.browser), (w.show_code, w.editor)):
+        show()
         assert pane.isAncestorOf(w.childAt(middle)) or w.childAt(middle) is pane
 
 
@@ -138,7 +138,7 @@ def test_detects_parts_and_completes_a_turn(make, server, project):
 
     server.replies += [EDIT, "All done."]
     w.editor.open(project / "a.vhd")
-    w.tabs.setCurrentIndex(EDITOR)  # replies must keep arriving behind the editor
+    w.show_code()  # replies must keep arriving behind the editor
     w.assistant.ask.setPlainText("Wrap q")
     w.assistant.send_button.click()
     until(lambda: w.assistant.approval)
@@ -314,32 +314,33 @@ def test_picking_my_own_message_is_refused(make, server):
     assert load_site("fake").reply == ".from-it"
 
 
+def names(w):
+    return [w.tabs.tabText(i) for i in range(w.tabs.count())]
+
+
 def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
     w = make()
     teach(w, server)
     server.replies += ["Answer one.", "Answer two.", "Answer three."]
     w.send("first")
-    until(lambda: "Answer one." in log_text(w))
+    until(lambda: "Answer one." in log_text(w) and not w._busy)
     first = w.browser.web
     w.assistant.reset.click()
     second = w.browser.web
-    w.tabs.setCurrentIndex(1)
-    spin(0.2)
-    row = w.browser.tab_row
-    corner = row.mapTo(w, row.rect().center())
-    shot = w.grab().toImage()
-    ratio = shot.devicePixelRatio()
-    seen = shot.pixelColor(int((corner.x() + 150) * ratio), int(corner.y() * ratio))
-    assert seen.name() == C["panel"]  # nothing of the editor behind shows through
-    assert second is not first and w.browser.bar.count() == 2
+    assert second is not first and w.browser.pages() == [first, second]
+    assert w.tabs.page() in w.editor.pages()  # the code stays in front
     assert w.assistant.conversations.currentWidget() is second.conversation
     until(lambda: w.report.get("input") == "found")
+    w.show_chat()
+    assert w.tabs.page() is second
     w.send("second")
-    assert not w.browser.tab_row.isEnabled()  # no switching while the AI is at work
+    index = w.tabs.pages().index
+    assert not w.tabs.isTabEnabled(index(first))  # no switching while the AI is at work
+    assert w.tabs.isTabEnabled(index(second)) and w.tabs.isTabEnabled(0)
     until(lambda: "Answer two." in log_text(w) and not w._busy)
     assert "@@tool" in server.received[1]  # a new chat gets the instructions again
 
-    w.browser.bar.setCurrentIndex(0)
+    w.tabs.choose(first)
     assert w.browser.web is first
     assert w.assistant.conversations.currentWidget() is first.conversation
     until(lambda: w.report.get("input") == "found")
@@ -347,13 +348,114 @@ def test_new_chat_opens_a_tab_with_its_own_conversation(make, server):
     until(lambda: "Answer three." in log_text(w) and not w._busy)
     assert server.received[2] == "third"
 
-    close = w.browser.bar.tabButton(0, QTabBar.ButtonPosition.RightSide)
-    close.click()
-    assert w.browser.tabs() == [second] and w.browser.web is second
-    w.browser.bar.tabButton(0, QTabBar.ButtonPosition.RightSide).click()
-    assert len(w.browser.tabs()) == 1 and w.browser.web is not second  # never without a chat
+    w.tabs.closer(first).click()
+    assert w.browser.pages() == [second] and w.browser.web is second is w.tabs.page()
+    w.tabs.closer(second).click()
+    third = w.tabs.page()
+    assert w.browser.pages() == [third] and third is not second  # never without a chat
     until(lambda: w.report.get("input") == "found")
     assert "closed" not in log_text(w)
+
+
+def test_each_browser_tab_has_its_own_website(make, server):
+    w = make()
+    teach(w, server)
+    Site(name="other", url=server.url, submit="auto", min_delay=0, stable_seconds=0.6,
+         reply='[data-role="assistant"]').save()  # fmt: skip
+    w._list_kinds()
+    assert [a.text() for a in w.kinds.actions() if a.text()] == [
+        "Code window", "Browser window: duck", "Browser window: fake", "Browser window: other"
+    ]  # fmt: skip
+    first = w.browser.web
+    w.kinds.actions()[-1].trigger()
+    second = w.tabs.page()
+    assert w.browser.pages() == [first, second] and w.browser.sites.currentText() == "other"
+    assert w.site.name == w.assistant.website.text() == "other"
+    until(lambda: w.report.get("input") == "found")
+    server.replies += ["From the other one.", "From the first one."]
+    w.send("one")
+    until(lambda: "From the other one." in log_text(w) and not w._busy)
+    w.tabs.choose(first)
+    assert w.browser.sites.currentText() == "fake" == w.site.name
+    until(lambda: w.report.get("input") == "found")
+    w.send("two")
+    until(lambda: "From the first one." in log_text(w) and not w._busy)
+    assert w.assistant.conversations.currentWidget() is first.conversation
+
+    w.browser.sites.setCurrentIndex(w.browser.sites.findText("other"))
+    w.browser.sites.activated.emit(w.browser.sites.currentIndex())
+    third = w.tabs.page()
+    w.report = {}
+    w.backend.surveyed.emit(first.driver, {"input": "found"})  # late news of the old chat
+    assert not w.report
+    assert w.browser.pages() == [third, second] and third.site_name == "other"
+    assert third.conversation is not second.conversation
+
+
+def test_code_windows_are_named_after_their_file(make, project):
+    (project / "b & c.vhd").write_text("x\n")
+    w = make()
+    pane, chat = w.editor, w.tabs.page
+    w.show_code()
+    blank = w.tabs.page()
+    assert names(w)[0] == "Code" and not w.tabs.closer(blank).isVisibleTo(w.tabs)
+    pane.open(project / "a.vhd")
+    assert names(w)[0] == "a.vhd" and len(pane.pages()) == 1  # in the empty window
+    pane.open(project / "b & c.vhd")
+    assert names(w)[:2] == ["a.vhd", "b && c.vhd"]
+    pane.open(project / "a.vhd")
+    assert w.tabs.page() is pane.current() and pane.current().path.name == "a.vhd"
+    pane.current().insertPlainText("x")
+    assert names(w)[0] == "a.vhd *"
+    pane.current().undo()
+    w._list_kinds()
+    w.kinds.actions()[0].trigger()
+    assert names(w)[:3] == ["a.vhd", "b && c.vhd", "Code"] and w.tabs.page() is pane.pages()[2]
+    assert not pane.view() and pane.can_close()
+    pane.close_page()
+    w.show_chat()
+    assert chat() in w.browser.pages()
+    pane.show_diff(project / "a.vhd", "a\n", "b\n")
+    assert names(w)[:3] == ["a.vhd", "a.vhd (proposed)", "b && c.vhd"]
+    assert w.tabs.page() is pane.diff and not w.tabs.closer(pane.diff)
+    pane.close_diff()
+    assert w.tabs.page().path.name == "a.vhd"
+    for _ in range(2):
+        pane.close_page()
+    assert names(w)[0] == "Code" and w.tabs.page() is pane.pages()[0] and not pane.can_close()
+
+
+def test_changing_the_project_starts_every_chat_afresh(make, server, tmp_path):
+    w = make()
+    Site(name="other", url=server.url).save()
+    w.add_browser("other")
+    w.add_browser("fake")
+    old = w.browser.pages()
+    w.editor.open(w.project / "a.vhd")
+    (new := tmp_path / "next").mkdir()
+    w.switch_project(new)
+    now = w.browser.pages()
+    assert sorted(p.site_name for p in now) == ["fake", "other"] and not set(now) & set(old)
+    assert w._chat.site_name == "fake" and w._chat in now and not w.editor.editors()
+    assert w.editor.projects.currentText() == str(new.resolve())
+    until(lambda: w.report.get("input") == "found" and w.backend.agent.project == new.resolve())
+
+
+def test_broken_website_file_does_not_stop_the_window(app, project, make):
+    from wild_harness.sites import home
+
+    w = make()
+    file = home() / "sites" / "fake.toml"
+    file.write_text("url = ")
+    chat = w._chat
+    w.open_site("fake")
+    assert w._chat is chat and "fake.toml" in log_text(w)
+    w.saved.sync()
+    again = MainWindow(project)
+    try:
+        assert again.site.name == "duck" and "fake.toml" in log_text(again)
+    finally:
+        again.close()
 
 
 def test_launch_message_and_icon(app):
@@ -386,9 +488,9 @@ def test_manual_send_and_stop(make, server):
     w.send("hello")
     until(lambda: w.assistant._send_card)
     spin(1)
-    assert server.received == [] and w.tabs.currentIndex() == BROWSER
+    assert server.received == [] and w.tabs.page() is w.browser.web
     js(w, "document.querySelector('[type=submit]').click()")
-    until(lambda: "Fine." in log_text(w))
+    until(lambda: "Fine." in log_text(w) and not w._busy)
     assert w.assistant._send_card is None
 
     server.delay = 2
@@ -397,7 +499,7 @@ def test_manual_send_and_stop(make, server):
     js(w, "document.querySelector('[type=submit]').click()")
     spin(0.8)
     w.assistant.stop_button.click()
-    until(lambda: "Stopped." in log_text(w))
+    until(lambda: "Stopped." in log_text(w) and not w._busy)
     server.delay = 0
     w.send("again")  # must wait for "late" and not mistake it for the answer
     until(lambda: w.assistant._send_card)
@@ -414,7 +516,7 @@ def test_pick_by_clicking(make, server):
         js(w, "box.value = 'hi'; document.querySelector('[type=submit]').click()")
         spin(0.8)
     assert w.report["reply"] == "missing"
-    w.tabs.setCurrentIndex(BROWSER)
+    w.show_chat()
 
     def click(selector):
         x, y = js(w, f"(r => [r.x + 8, r.y + 6])([...document.querySelectorAll('{selector}')]"
@@ -452,7 +554,7 @@ def test_rich_text_box_and_iframe(make, server):
     until(lambda: w.report.get("input") == "found")
     server.replies += ["Rich reply."]
     w.send("line one\n\n  line two")
-    until(lambda: "Rich reply." in log_text(w))
+    until(lambda: "Rich reply." in log_text(w) and not w._busy)
     assert "  line two" in server.received[0]
 
     Site(name="framed", url=server.url + "framed", submit="auto", min_delay=0, stable_seconds=0.6,
@@ -482,7 +584,7 @@ def test_limits_and_missing_replies_are_reported(make, server):
     teach(w, server)
     js(w, "box.addEventListener('input', () => box.value = box.value.slice(0, 5))")
     w.send("longer than five")
-    until(lambda: "whole message" in log_text(w))
+    until(lambda: "whole message" in log_text(w) and not w._busy)
     w.open_site("fake")
     until(lambda: w.report.get("input") == "found" and w.assistant.send_button.isEnabled())
     js(w, "f.onsubmit = () => { log.innerHTML = '<p id=limit>Limit reached</p>'; return false }")
@@ -501,7 +603,7 @@ def test_separate_browser_window(make, server):
     until(lambda: w.report.get("input") == "found", 30)
     server.replies += ["From the other window."]
     w.send("hello")
-    until(lambda: "From the other window." in log_text(w))
+    until(lambda: "From the other window." in log_text(w) and not w._busy)
     server.replies += ["In a new tab."]
     w.new_chat()
     until(lambda: not w._busy and w.report.get("input") == "found", 20)
@@ -608,7 +710,7 @@ def test_open_in_is_remembered(make):
     w = make(open_in="copy")
     w.browser.place.setCurrentIndex(w.browser.place.findData("app"))
     w._move_site()
-    assert load_site("fake").open_in == "app" and w.browser.tabs()
+    assert load_site("fake").open_in == "app" and w.browser.web
     until(lambda: w.report.get("input") == "found")
 
 
@@ -775,7 +877,7 @@ def test_find_and_replace(app, project):
 def test_editor_keys(make, project):
     w = make()
     pane = w.editor
-    w.tabs.setCurrentIndex(EDITOR)
+    w.show_code()
     pane.open(project / "a.vhd")
     w.activateWindow()
     until(lambda: pane.current().hasFocus())
@@ -798,7 +900,7 @@ def test_editor_keys(make, project):
     w.assistant.ask.setFocus()
     QTest.keyClick(w.assistant.ask, key.Key_Escape)
     assert w.assistant.ask.hasFocus()
-    w.tabs.setCurrentIndex(BROWSER)
+    w.show_chat()
     assert not pane.bar.menus.isEnabled()
 
 

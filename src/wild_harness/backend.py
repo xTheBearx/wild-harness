@@ -21,7 +21,6 @@ from .chat import Chat
 from .driver import (
     BrowserError,
     Driver,
-    ExtensionDriver,
     PageBusy,
     TabClosed,
     WindowDriver,
@@ -50,7 +49,7 @@ class Backend(QObject):
     answered = Signal()  # the open approval is settled
     send_wanted = Signal(bool)  # the user must press send on the page, or no longer has to
     working = Signal(bool)
-    surveyed = Signal(object)  # which parts of the page are known, see Chat.survey
+    surveyed = Signal(object, object)  # a Driver, and what is known of its page: Chat.survey
     picking = Signal(str)  # the part being picked, or ""
     copied = Signal(str)  # a message for the user to paste into the website
     copied_wanted = Signal(bool)  # the user must copy the reply, or no longer has to
@@ -73,7 +72,7 @@ class Backend(QObject):
         self._pick: asyncio.Task | None = None
         self._watch: asyncio.Task | None = None
         self._chats: dict[Driver, Chat] = {}  # one for each browser tab
-        self._opening: asyncio.Task | None = None
+        self._opening: tuple[asyncio.Task, Driver] | None = None
         self._mcp_task: asyncio.Task | None = None
         self._mcp_stop = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -108,7 +107,7 @@ class Backend(QObject):
             self._submit(self._set_project(self.agent.project))
 
     def set_site(self, site: Site | None, driver: Driver | None) -> None:
-        """Use a site in one tab of the built-in browser, or elsewhere (None)."""
+        """Use the chat in one tab. The chats in other tabs stay as they are."""
         self._submit(self._set_site(copy.deepcopy(site), driver))
 
     def update_site(self, site: Site) -> None:
@@ -117,7 +116,7 @@ class Backend(QObject):
 
     def forget(self, driver: Driver) -> None:
         """A tab was closed."""
-        self.loop.call_soon_threadsafe(self._chats.pop, driver, None)
+        self._submit(self._forget(driver))
 
     def send(self, text: str, parts: list[Part] | None = None) -> None:
         sent = []
@@ -162,8 +161,9 @@ class Backend(QObject):
 
     def new_window_tab(self) -> None:
         async def work() -> None:
-            await self.chat.driver.new_tab()
-            self.chat = type(self.chat)(self.chat.site, self.chat.driver, self)
+            driver = self.chat.driver
+            await driver.new_tab()
+            self.chat = self._chats[driver] = type(self.chat)(self.chat.site, driver, self)
             self.agent.chat = self.chat
             await self._watch_chat()
 
@@ -282,28 +282,36 @@ class Backend(QObject):
             self._mcp_task = self.mcp = None
 
     async def _set_site(self, site: Site | None, driver: Driver | None) -> None:
-        await self._cancel(self._opening)  # it may be waiting for the user
+        if self._opening:
+            await self._cancel(self._opening[0])  # it may be waiting for the user
         async with self._lock:
             await self._cancel(self._watch)
-            old, self.chat = self.chat, None
-            if old and old.driver is not driver:
-                await old.driver.close()
-            if site is None:
+            self.chat = None
+            if site is None or driver is None:
                 return
-            if driver is None:
-                kinds = {"extension": ExtensionDriver, "copy": PasteDriver}
-                driver = kinds.get(site.open_in, WindowDriver)(site)
+            if driver not in self._chats:
                 if site.open_in == "extension":
                     self.hint("Press Allow in your browser to connect")
-                self._opening = asyncio.current_task()
+                self._opening = (asyncio.current_task(), driver)
                 try:
                     await driver.start()
                 finally:
                     self._opening = None
-            kind = PasteChat if isinstance(driver, PasteDriver) else Chat
-            self.chat = self._chats.setdefault(driver, kind(site, driver, self))
+                kind = PasteChat if isinstance(driver, PasteDriver) else Chat
+                self._chats[driver] = kind(site, driver, self)
+            self.chat = self._chats[driver]
             self.chat.site = site  # another tab may have learned more about it
             await self._watch_chat()
+
+    async def _forget(self, driver: Driver) -> None:
+        if self._opening and self._opening[1] is driver:
+            await self._cancel(self._opening[0])
+        async with self._lock:
+            if chat := self._chats.pop(driver, None):
+                if chat is self.chat:
+                    await self._cancel(self._watch)
+                    self.chat = None
+                await driver.close()
 
     async def _watch_chat(self) -> None:
         await self._cancel(self._watch)
@@ -329,7 +337,7 @@ class Backend(QObject):
                 return
             except BrowserError as e:
                 self.failed.emit(str(e), False)
-                self.surveyed.emit({"closed": True})
+                self.surveyed.emit(chat.driver, {"closed": True})
                 return
             await asyncio.sleep(1)
 
@@ -341,7 +349,7 @@ class Backend(QObject):
         if report["changed"]:
             self.site_changed.emit(copy.deepcopy(chat.site))
         await chat.outline(self.show_outlines)
-        self.surveyed.emit(report)
+        self.surveyed.emit(chat.driver, report)
 
     async def _start(self, work) -> None:
         if self._turn:
@@ -389,4 +397,5 @@ class Backend(QObject):
         for task in (self._turn, self._pick):
             await self._cancel(task)
         await self._set_site(None, None)
+        await asyncio.gather(*(self._forget(d) for d in list(self._chats)))
         await self._stop_servers()
