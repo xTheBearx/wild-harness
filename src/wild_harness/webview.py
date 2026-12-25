@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QDateTime, QObject, Qt, QUrl, Signal
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
     QWebEngineProfile,
@@ -22,6 +22,34 @@ from .sites import home
 WORLD = QWebEngineScript.ScriptWorldId.ApplicationWorld.value  # apart from the page's own scripts
 
 
+# What a certificate may be used for, as object ids in their stored form.
+LIMITED = bytes.fromhex("0603551d25")  # only for the uses it lists
+SIGN_IN = bytes.fromhex("06082b06010505070302"), bytes.fromhex("0604551d2500")  # sites, anything
+SMART_CARD = bytes.fromhex("060a2b060104018237140202")  # signing in to Windows
+
+
+def sign_in_choices(certificates: list) -> list[tuple[str, object]]:
+    """The certificates that can sign someone in, best first, each with a line describing it.
+
+    Work badges also hold certificates for signing and encrypting e-mail, under the same name.
+    """
+    now, choices = QDateTime.currentDateTime(), []
+    for c in certificates:
+        data = bytes(c.toDer().data())
+        card, expired = SMART_CARD in data, c.expiryDate() < now
+        usable = card or LIMITED not in data or any(use in data for use in SIGN_IN)
+        text = (
+            f"{c.subjectDisplayName()}{' (smart card sign-in)' if card else ''}, issued by "
+            f"{c.issuerDisplayName()}, {'EXPIRED' if expired else 'valid until'} "
+            f"{c.expiryDate().toString('yyyy-MM-dd')}"
+        )
+        choices.append((not usable, expired, not card, text, c))
+    if any(not c[0] for c in choices):
+        choices = [c for c in choices if not c[0]]
+    choices.sort(key=lambda c: c[:3])
+    return [(f"{i}. {c[3]}", c[4]) for i, c in enumerate(choices, 1)]
+
+
 class Page(QWebEnginePage):
     """A page that can ask for client certificates, security keys and new windows."""
 
@@ -33,7 +61,7 @@ class Page(QWebEnginePage):
 
     def createWindow(self, _kind) -> QWebEnginePage:
         """Sign-in pages often open a second window; show it as a dialog."""
-        dialog = QDialog(self.view.window())
+        dialog = QDialog(self.view.window(), objectName="popup")
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.resize(720, 720)
         view = QWebEngineView(dialog)
@@ -48,18 +76,17 @@ class Page(QWebEnginePage):
         return page
 
     def _certificate(self, selection) -> None:
-        certificates = selection.certificates()
-        names = [
-            f"{i + 1}. {c.subjectDisplayName()}, issued by {c.issuerDisplayName()}, "
-            f"until {c.expiryDate().toString('yyyy-MM-dd')}"
-            for i, c in enumerate(certificates)
-        ]
-        host = selection.host().host()
+        choices = dict(sign_in_choices(selection.certificates()))
+        text = (
+            f"{selection.host().host()} asks for your smart card or certificate.\n"
+            "Windows may then ask for your PIN, in a window that can open behind this one.\n\n"
+            "If you cancel, press Retry card on the Browser tab to be asked again."
+        )
         name, ok = QInputDialog.getItem(
-            self.view, "Choose a certificate", f"{host} asks for a certificate:", names, 0, False
+            self.view, "Sign in with a certificate", text, list(choices), 0, False
         )
         if ok and name:
-            selection.select(certificates[names.index(name)])
+            selection.select(choices[name])
         else:
             selection.selectNone()
 
@@ -95,8 +122,8 @@ class Page(QWebEnginePage):
         elif state in (states.FinishTokenCollection, states.RequestFailed):
             failed = state == states.RequestFailed
             text = (
-                "The security key could not be used. Try again, or use a separate window "
-                "(Open in Edge instead)."
+                'The security key could not be used. Try again, or set "Open in" to Separate '
+                "Edge window."
                 if failed
                 else f"Touch your security key to sign in to {site}."
             )
@@ -122,15 +149,22 @@ class WebTab(QWebEngineView):
 
     def __init__(self, profile: QWebEngineProfile, url: str) -> None:
         super().__init__()
-        self.site_page: Page | None = Page(profile, self)
-        self.setPage(self.site_page)
+        self.site_page: Page | None = None
         self.driver = EmbeddedDriver(self)
+        self.open(profile, url)
+
+    def open(self, profile: QWebEngineProfile, url: str) -> None:
+        self.site_page = Page(profile, self)
+        self.setPage(self.site_page)
         self.site_page.load(QUrl(url))
 
-    def dispose(self) -> None:
+    def drop_page(self) -> None:
         page, self.site_page = self.site_page, None
         if page:
             delete(page)
+
+    def dispose(self) -> None:
+        self.drop_page()
         self.deleteLater()
 
 
@@ -150,11 +184,25 @@ class Profiles:
             self._open[name] = profile
         return self._open[name]
 
+    def renew(self, name: str) -> QWebEngineProfile:
+        """Start the site's profile afresh, once all its pages are gone.
+
+        The browser remembers which certificate was chosen, and also that none was: without
+        this, someone who cancelled or had no card in is not asked again. Saved sign-ins stay.
+        """
+        if name in self._open:
+            delete(self._open.pop(name))
+        return self.get(name)
+
     def dispose(self) -> None:
         """Every page must be gone before this, or the sign-in may not be saved."""
         for profile in self._open.values():
             delete(profile)
         self._open.clear()
+
+
+def inner_frames(frame) -> list:
+    return [f for child in frame.children() for f in (child, *inner_frames(child))]
 
 
 class EmbeddedDriver(QObject, Driver):
@@ -207,7 +255,7 @@ class EmbeddedDriver(QObject, Driver):
 
     async def frames(self) -> list[str]:
         def work(page, reply) -> None:
-            reply([f.url().host() for f in page.mainFrame().children() if f.url().host()])
+            reply([f.url().host() for f in inner_frames(page.mainFrame()) if f.url().host()])
 
         return await self._ask(work)
 
@@ -217,7 +265,7 @@ class EmbeddedDriver(QObject, Driver):
         def work(page, reply) -> None:
             where = page.mainFrame()
             if frame:
-                where = next((f for f in where.children() if f.url().host() == frame), None)
+                where = next((f for f in inner_frames(where) if f.url().host() == frame), None)
                 if where is None:
                     reply(PageBusy())
                     return

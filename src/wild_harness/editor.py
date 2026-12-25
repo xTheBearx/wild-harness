@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from .highlight import Highlighter, language_for
 from .theme import C, badge, button, close_button, code_font, label, panel, row
+from .tools import decode
 from .ui import clean
 
 MAX_SIZE = 10_000_000
@@ -127,10 +128,7 @@ class FileEditor(CodeView):
             raise OSError("The file is too large to open here.")
         if b"\0" in data:
             raise OSError("This is not a text file.")
-        try:
-            text, self.encoding = data.decode("utf-8"), "utf-8"
-        except UnicodeDecodeError:
-            text, self.encoding = data.decode("latin-1"), "latin-1"
+        text, self.encoding = decode(data)
         self.newline = "\r\n" if "\r\n" in text else "\n"
         self.disk = data
         spot = self.textCursor().position()

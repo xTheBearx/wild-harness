@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import sys
@@ -6,10 +7,12 @@ from pathlib import Path
 import pytest
 from conftest import FakeUI
 
+from wild_harness.agent import shorten
+from wild_harness.driver import EXTENSION, BrowserError, find_extension, refuse_if_blocked
 from wild_harness.mcp_client import McpTools
 from wild_harness.protocol import INSTRUCTIONS, incomplete, is_sample, parse, parse_reply, prose
 from wild_harness.sites import Site, SiteError, load_site, site_names
-from wild_harness.tools import ProjectTools, ToolError, check_args
+from wild_harness.tools import ProjectTools, ToolError, check_args, fit
 from wild_harness.ui import clean
 
 
@@ -171,3 +174,123 @@ def test_samples_in_the_instructions_are_recognised():
     assert not is_sample(
         parse('@@tool write_file\n{"path": "example.txt"}\n@@content\nx\n@@end')[0]
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '  @@tool read_file\n  {"path": "a"}\n  @@end',
+        '**@@tool read_file**\n{"path": "a"}\n**@@end**',
+        "@@tool read_file\n{\u201cpath\u201d: \u201ca\u201d}\n@@end",
+    ],
+)
+def test_untidy_calls_are_understood(text):
+    (call,) = parse(text)
+    assert (call.name, call.args, call.error) == ("read_file", {"path": "a"}, "")
+    assert prose(f"Reading.\n~~~~\n{text}\n~~~~\nWait.") == "Reading.\n\nWait."
+
+
+def test_indented_call_keeps_relative_indentation():
+    text = (
+        '  @@tool write_file\n  {"path": "a"}\n  @@content\n  if x:\n    y\n    @@tool z\n  @@end'
+    )
+    (call,) = parse(text)
+    assert call.args["content"] == "if x:\n  y\n  @@tool z"
+
+
+async def test_edit_with_other_spaces_and_tabs(tmp_path):
+    tools = ProjectTools(tmp_path, FakeUI([None] * 9))
+    file = tmp_path / "a.vhd"
+    file.write_bytes(b"port (\r\n\tclk   : in bit;  \r\n\td : in bit\r\n);\r\n")
+    await tools.edit_file(
+        "a.vhd",
+        "    clk : in bit;\n    d : in bit",
+        "    clk : in bit;\n    en : in bit;\n        x",
+    )
+    # The kept line is untouched, and new lines are indented with tabs like the rest.
+    after = b"port (\r\n\tclk   : in bit;  \r\n\ten : in bit;\r\n\t\tx\r\n);\r\n"
+    assert file.read_bytes() == after
+    file.write_text("if a:\n    b\nif a:\n\tb\n")
+    with pytest.raises(ToolError, match="0 times"):  # fits two places
+        await tools.edit_file("a.vhd", "if a:\n  b", "c")
+    file.write_text("one\n  two = 2\n  three\n")
+    with pytest.raises(ToolError, match="closest part of the file is:\n  two = 2\n  three"):
+        await tools.edit_file("a.vhd", "  two = 2\n  tree", "c")
+
+
+def test_fit_refuses_unclear_indentation():
+    assert fit("  a\n    b\n", "a\nb", "a\nc") is None  # the AI dropped the structure
+    assert fit("  a\n    b\n", "\ta\n\t\tb", "\ta\n\t\tc\n\t\t\td") == "  a\n    c\n      d\n"
+
+
+async def test_latin1_files(tmp_path):
+    tools = ProjectTools(tmp_path, FakeUI([None]))
+    (tmp_path / "z.vhd").write_bytes("-- Z\u00e4hler\nold\n".encode("latin-1"))
+    assert "Z\u00e4hler" in await tools.read_file("z.vhd")
+    assert "z.vhd:2" in await tools.search_files("old")
+    await tools.edit_file("z.vhd", "old", "\u00fc")
+    assert (tmp_path / "z.vhd").read_bytes() == "-- Z\u00e4hler\n\u00fc\n".encode("latin-1")
+    with pytest.raises(ToolError, match="Latin-1"):
+        await tools.edit_file("z.vhd", "\u00fc", "\u2192")
+    (tmp_path / "b.bin").write_bytes(b"a\0b")
+    with pytest.raises(ToolError, match="not a text file"):
+        await tools.read_file("b.bin")
+
+
+async def test_stopped_command_shows_its_output(tmp_path):
+    tools = ProjectTools(tmp_path, FakeUI([None]))
+    script = "import time; print('ERROR line 12', flush=True); time.sleep(30)"
+    with pytest.raises(ToolError, match="(?s)after 2 seconds.*ERROR line 12"):
+        await tools.run_command(f'"{sys.executable}" -c "{script}"', 2)
+
+
+def test_long_results_keep_the_end_of_command_output():
+    text = "start" + "x" * 1000 + "the error"
+    assert shorten(text, 300, 200).endswith("the error") and shorten(text, 300, 200)[:5] == "start"
+    assert "the error" not in shorten(text, 300, 0) and shorten("ab", 3, 2) == "ab"
+
+
+def test_old_window_setting(tmp_path):
+    folder = tmp_path / "home" / "sites"
+    folder.mkdir(parents=True)
+    (folder / "old.toml").write_text('url = "https://a.example"\nwindow = true\n')
+    assert load_site("old").open_in == "edge"
+    (folder / "old.toml").write_text('url = "https://a.example"\nwindow = false\n')
+    assert load_site("old").open_in == "app"
+
+
+def test_company_policy_is_explained(monkeypatch):
+    class Winreg:
+        HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER = 1, 2
+        value = 0
+
+        @staticmethod
+        def OpenKey(root, key):
+            assert key == r"SOFTWARE\Policies\Microsoft\Edge"
+            if root == 1:
+                raise FileNotFoundError
+            return contextlib.nullcontext()
+
+        @staticmethod
+        def QueryValueEx(_key, name):
+            assert name == "RemoteDebuggingAllowed"
+            return Winreg.value, 4
+
+    monkeypatch.setitem(sys.modules, "winreg", Winreg)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(BrowserError, match="turned off remote debugging.*Copy and paste"):
+        refuse_if_blocked("C:/Edge/msedge.exe")
+    Winreg.value = 1
+    refuse_if_blocked("C:/Edge/msedge.exe")
+
+
+def test_extension_is_found_in_the_profile_used_last(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LocalAppData", str(tmp_path))
+    data = tmp_path / "Microsoft/Edge/User Data"
+    assert find_extension("edge") == ""
+    for age, name in enumerate(("Default", "Profile 1")):
+        (data / name / "Extensions" / EXTENSION).mkdir(parents=True)
+        (data / name / "Preferences").touch()
+        os.utime(data / name / "Preferences", (age, age))
+    assert find_extension("edge") == "Profile 1"

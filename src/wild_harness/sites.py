@@ -19,6 +19,14 @@ def home() -> Path:
     return Path(os.environ.get("WILD_HARNESS_HOME") or Path.home() / ".wild-harness")
 
 
+PLACES = {
+    "app": "This window",
+    "edge": "Separate Edge window",
+    "extension": "My everyday Edge",
+    "copy": "Copy and paste",
+}
+
+
 @dataclass
 class Site:
     name: str
@@ -35,7 +43,7 @@ class Site:
     min_delay: float = 2.0  # seconds between automatic messages
     stable_seconds: float = 3.0  # a reply is finished after this long unchanged
     reply_timeout: float = 180.0  # give up after this long with no progress
-    window: bool = False  # open in a separate Edge/Chrome window, not inside the app
+    open_in: str = "app"  # where the website is used, one of PLACES
     browser: str = "auto"  # auto, edge, chrome, or a path to a Chromium-based browser
     browser_args: list[str] = field(default_factory=list)
     auth_servers: str = ""  # hosts allowed Windows sign-in (Kerberos/NTLM), e.g. "*.corp.example"
@@ -51,6 +59,8 @@ class Site:
             raise SiteError("The address must start with https://")
         if self.submit not in ("manual", "auto"):
             raise SiteError(f'{self.name}: submit must be "manual" or "auto"')
+        if self.open_in not in PLACES:
+            raise SiteError(f"{self.name}: open_in must be one of {', '.join(PLACES)}")
         if self.max_chars < 6000:
             raise SiteError(f"{self.name}: max_chars must be at least 6000 to fit the instructions")
         self.hosts = self.hosts or [parts.hostname]
@@ -96,6 +106,8 @@ def load_site(name: str) -> Site:
             data |= tomllib.loads(path.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as e:
             raise SiteError(f"{path}: {e}") from e
+    if data.pop("window", False):  # as saved by earlier versions
+        data.setdefault("open_in", "edge")
     if not data:
         raise SiteError(f"No site named {name!r}. Known sites: {', '.join(site_names())}")
     try:

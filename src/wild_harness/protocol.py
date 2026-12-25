@@ -22,6 +22,9 @@ from dataclasses import dataclass, field
 
 _START = re.compile(r"@@tool\s+([\w.:/-]+)\s*")
 _SECTION = re.compile(r"@@([a-z_]+)\s*")
+# Some models indent a call, or put its lines in bold.
+_LOOSE = re.compile(r"([ \t]*)[*`]*@@tool\s+([\w.:/-]+)[*`]*\s*")
+_QUOTES = str.maketrans("\u201c\u201d\u2018\u2019", "\"\"''")
 
 
 @dataclass
@@ -37,7 +40,8 @@ def parse(text: str) -> list[Call]:
     head: list[str] = []
     sections: dict[str, list[str]] = {}
     current = head
-    error = ""
+    error = indent = ""
+    loose = False
 
     def finish(problem: str = "") -> None:
         args: dict = {}
@@ -45,7 +49,10 @@ def parse(text: str) -> list[Call]:
         raw = "\n".join(head).strip()
         if raw and not problem:
             try:
-                args = json.loads(raw)
+                try:
+                    args = json.loads(raw)
+                except json.JSONDecodeError:
+                    args = json.loads(raw.translate(_QUOTES))
                 if not isinstance(args, dict):
                     problem = "The arguments must be one JSON object."
             except json.JSONDecodeError as e:
@@ -56,6 +63,14 @@ def parse(text: str) -> list[Call]:
 
     for line in text.replace("\r\n", "\n").split("\n"):
         start = _START.fullmatch(line)
+        if not start and name is None and (odd := _LOOSE.fullmatch(line)):
+            loose, indent, start = True, odd[1], _START.fullmatch(f"@@tool {odd[2]}")
+        elif start:
+            loose, indent = False, ""
+        elif loose:
+            line = line.removeprefix(indent)
+            if line.lstrip("*`").startswith("@@"):
+                line = line.strip("*` \t")
         if start:
             if name is not None:
                 finish("The call has no @@end line, so it was not run.")
@@ -89,7 +104,9 @@ def incomplete(text: str) -> bool:
 
 def prose(text: str) -> str:
     """The reply without its tool calls, for display."""
-    return re.sub(r"(?ms)^@@tool\s.*?(^@@end\s*$|\Z)", "", text).strip()
+    text = re.sub(r"(?ms)^[ \t*`]*@@tool\s.*?(^[ \t*`]*@@end[*`]*\s*?$|\Z)", "", text)
+    # A copied reply still has the fences that were around its calls.
+    return re.sub(r"(?m)^[ \t]*(~{3,}|`{3,}).*\n\s*^[ \t]*\1[ \t]*$", "", text).strip()
 
 
 def is_sample(call: Call) -> bool:

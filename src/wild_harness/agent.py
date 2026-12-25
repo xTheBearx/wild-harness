@@ -25,6 +25,16 @@ def describe(call: Call) -> str:
     }.get(call.name, f"Use {call.name[:80]}")
 
 
+def shorten(text: str, limit: int, tail: int) -> str:
+    """Cut a long result, keeping this much of its end: a command's errors come last."""
+    over = len(text) - limit
+    if over <= 0:
+        return text
+    if tail:
+        return f"{text[: limit - tail]}\n[cut: {over} characters]\n{text[-tail:]}"
+    return f"{text[:limit]}\n[cut: {over} more characters. Ask for a smaller part.]"
+
+
 class Agent:
     def __init__(self, chat, mcp: McpTools, project: Path, ui) -> None:
         self.chat = chat  # anything with send(text) and wait_reply()
@@ -113,11 +123,7 @@ class Agent:
         parts = []
         for number, call in enumerate(calls, 1):
             result = await self._run(call)
-            if len(result) > share:
-                result = (
-                    result[:share]
-                    + f"\n[cut: {len(result) - share} more characters. Ask for a smaller part.]"
-                )
+            result = shorten(result, share, share * 2 // 3 if call.name == "run_command" else 0)
             parts.append(f"Result {number}, {call.name[:60]}:\n{result}")
         if dropped:
             parts.append(f"{len(dropped)} further calls were not run: at most 10 per reply.")

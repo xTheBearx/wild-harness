@@ -19,6 +19,7 @@ SECRET_NAMES = [
 ]  # fmt: skip
 SECRET_DIRS = {".git", ".ssh", ".aws", ".azure", ".gnupg"}
 MAX_FILE = 5_000_000
+MAX_OUTPUT = 1_000_000
 
 
 class ToolError(Exception):
@@ -31,6 +32,81 @@ class Tool:
     description: str
     params: dict[str, str]  # name -> description; a trailing "?" marks an optional one
     run: Callable[..., Awaitable[str]]
+
+
+def decode(data: bytes) -> tuple[str, str]:
+    """Text and its encoding. Older source files are often Latin-1, not UTF-8."""
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return data.decode("latin-1"), "latin-1"
+
+
+def _lead(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _words(line: str) -> str:
+    return " ".join(line.split())
+
+
+def fit(text: str, old: str, new: str) -> str | None:
+    """Make an edit whose old lines differ from the file only in spaces and tabs.
+
+    Returns the new text, or None if that is not certain. Lines the edit keeps stay as they
+    are in the file, and new lines are indented the way the file is.
+    """
+    lines, wanted = text.split("\n"), old.split("\n")
+    if not any(w.strip() for w in wanted):
+        return None
+    keys, sought, size = [_words(x) for x in lines], [_words(w) for w in wanted], len(wanted)
+    places = [i for i in range(len(lines) - size + 1) if keys[i : i + size] == sought]
+    if len(places) != 1:
+        return None
+    have = lines[places[0] : places[0] + size]
+    kept, indents, widths = dict(zip(wanted, have, strict=True)), {}, []
+    for w, h in kept.items():
+        if w.strip():
+            a, b = _lead(w), _lead(h)
+            if indents.setdefault(a, b) != b:
+                return None  # one indentation stands for two in the file
+            for spaces, tabs in ((a, b), (b, a)):
+                if spaces and tabs and not spaces.strip(" ") and not tabs.strip("\t"):
+                    widths.append(len(spaces) // len(tabs))
+    indents.setdefault("", "")
+    width = max(widths, default=4) or 4
+    tabs = any("\t" in _lead(h) for h in have)
+
+    def indented(line: str) -> str:
+        lead = _lead(line)
+        if lead not in indents:
+            known = max((k for k in indents if lead.startswith(k)), key=len)
+            deep = lead[len(known) :].expandtabs(width)
+            if tabs:
+                deep = "\t" * (len(deep) // width) + " " * (len(deep) % width)
+            return indents[known] + deep + line.lstrip()
+        return indents[lead] + line.lstrip()
+
+    result = [kept[n] if n in kept else indented(n) if n.strip() else n for n in new.split("\n")]
+    return "\n".join(lines[: places[0]] + result + lines[places[0] + size :])
+
+
+def closest(text: str, old: str) -> str:
+    """The part of a file most like the lines looked for, so the AI can copy it."""
+    lines, sought = text.split("\n"), [_words(w) for w in old.split("\n")]
+    if len(lines) > 20_000 or len(sought) > 60:
+        return ""
+    keys = [_words(x) for x in lines]
+
+    def score(i: int) -> int:
+        return sum(
+            bool(k) and k == s for k, s in zip(keys[i : i + len(sought)], sought, strict=False)
+        )
+
+    best = max(range(len(lines)), key=score)
+    if not score(best):
+        return ""
+    return "\nThe closest part of the file is:\n" + "\n".join(lines[best : best + len(sought)])
 
 
 def is_secret(rel: Path) -> bool:
@@ -98,10 +174,10 @@ class ProjectTools:
             )
         if full.stat().st_size > MAX_FILE:
             raise ToolError(f"{rel.as_posix()} is too large.")
-        try:
-            return full.read_bytes().decode("utf-8")
-        except UnicodeDecodeError:
-            raise ToolError(f"{rel.as_posix()} is not UTF-8 text.") from None
+        data = full.read_bytes()
+        if b"\0" in data:
+            raise ToolError(f"{rel.as_posix()} is not a text file.")
+        return decode(data)[0]
 
     def _walk(self, start: Path):
         if start.is_file():
@@ -163,6 +239,13 @@ class ProjectTools:
             raise ToolError("Files inside .git cannot be changed.")
         if before == after:
             return f"{name} already has that content."
+        encoding = "utf-8" if before is None else decode(full.read_bytes())[1]
+        try:
+            data = after.encode(encoding)
+        except UnicodeEncodeError as e:
+            raise ToolError(
+                f"{name} is stored as Latin-1, which has no {after[e.start]!r}. Use another one."
+            ) from None
         verb = "Create" if before is None else "Change"
         refusal = await self.ui.approve(
             f"{verb} {name}?", always_key="edit", change=(full, before or "", after)
@@ -173,7 +256,7 @@ class ProjectTools:
         if (self._load(full, rel) if full.exists() else None) != before:
             raise ToolError(f"{name} changed in the meantime. Read it again.")
         full.parent.mkdir(parents=True, exist_ok=True)
-        full.write_bytes(after.encode("utf-8"))
+        full.write_bytes(data)
         return f"{name} saved."
 
     async def edit_file(self, path: str, old: str, new: str) -> str:
@@ -183,12 +266,13 @@ class ProjectTools:
         text = before.replace("\r\n", "\n")
         old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
         found = text.count(old) if old else 0
-        if found != 1:
+        after = text.replace(old, new) if found == 1 else None if found else fit(text, old, new)
+        if after is None:
             raise ToolError(
                 f"@@old occurs {found} times in {rel.as_posix()}; it must occur exactly once. "
-                "Read the file again and copy the text exactly, with more lines if needed."
+                "Copy the text exactly as it is in the file, with more lines if needed."
+                + ("" if found else closest(text, old))
             )
-        after = text.replace(old, new)
         # Mixed line endings would change on lines the edit never touched, so refuse those.
         if crlf and text.replace("\n", "\r\n") != before:
             raise ToolError(f"{rel.as_posix()} mixes line endings; use write_file instead.")
@@ -223,14 +307,31 @@ async def run_shell(command: str, cwd: Path, timeout: float) -> str:
         start_new_session=os.name != "nt",
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
+    out = bytearray()
+
+    async def collect() -> None:
+        while part := await proc.stdout.read(65536):
+            out.extend(part)
+            del out[:-MAX_OUTPUT]  # errors are usually at the end
+        await proc.wait()
+
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        await asyncio.wait_for(collect(), timeout)
     except TimeoutError:
-        raise ToolError(f"Stopped: still running after {timeout} seconds.") from None
+        raise ToolError(
+            f"Stopped: still running after {timeout} seconds. Its output so far:\n{_printed(out)}"
+        ) from None
     finally:  # also runs when the user presses Ctrl+C
         if proc.returncode is None:
             await _kill_tree(proc)
-    return f"Exit code {proc.returncode}\n" + out.decode("utf-8", "replace")
+    return f"Exit code {proc.returncode}\n" + _printed(out)
+
+
+def _printed(out: bytearray) -> str:
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:  # older Windows programs use the console's own encoding
+        return out.decode("oem" if os.name == "nt" else "latin-1", "replace")
 
 
 async def _kill_tree(proc: asyncio.subprocess.Process) -> None:

@@ -388,6 +388,11 @@ def test_rich_text_box_and_iframe(make, server):
     until(lambda: w.report.get("input") == "found")
     assert load_site("framed").frame == "localhost"
 
+    Site(name="nested", url=server.url + "nested", submit="auto").save()  # a frame in a frame
+    w.open_site("nested")
+    until(lambda: w.report.get("input") == "found")
+    assert load_site("nested").frame == "localhost"
+
 
 def test_never_types_on_sign_in_pages_or_other_hosts(make, server):
     w = make("login")
@@ -418,7 +423,7 @@ def test_limits_and_missing_replies_are_reported(make, server):
 )
 def test_separate_browser_window(make, server):
     path = os.environ.get("WILD_HARNESS_BROWSER") or "/opt/pw-browsers/chromium"
-    w = make(window=True, browser=path, browser_args=["--headless=new", "--no-sandbox"],
+    w = make(open_in="edge", browser=path, browser_args=["--headless=new", "--no-sandbox"],
              reply='[data-role="assistant"]')  # fmt: skip
     until(lambda: w.report.get("input") == "found", 30)
     server.replies += ["From the other window."]
@@ -433,6 +438,86 @@ def test_separate_browser_window(make, server):
     process = w.backend.chat.driver._process
     process.terminate()
     until(lambda: "closed" in log_text(w))
+
+
+def test_separate_window_waits_for_sign_in(make, server):
+    """The browser takes no connection while a page waits for a card or PIN."""
+    path = os.environ.get("WILD_HARNESS_BROWSER") or "/opt/pw-browsers/chromium"
+    w = make("slow", open_in="edge", browser=path, browser_args=["--headless=new", "--no-sandbox"])
+    until(lambda: w.backend.chat, 10)  # connected, although the site has not answered yet
+    assert w.report.get("input") != "found"
+    server.go_on.set()
+    until(lambda: w.report.get("input") == "found", 20)
+    assert not w.assistant._problem
+
+
+def test_smart_card_is_asked_for_again(app, project, card_site, monkeypatch):
+    from PySide6.QtNetwork import QSsl, QSslCertificate, QSslKey
+
+    from wild_harness import webview
+
+    get, asked, answers = webview.Profiles.get, [], [False, True]
+
+    def with_card(self, name):
+        new = name not in self._open
+        profile = get(self, name)
+        for pem, key in card_site.badge if new else ():
+            rsa = QSslKey(key.read_bytes(), QSsl.KeyAlgorithm.Rsa)
+            profile.clientCertificateStore().add(QSslCertificate.fromPath(str(pem))[0], rsa)
+        return profile
+
+    def choose(_parent, _title, _text, names, *_):
+        asked.append(names)
+        return names[0], answers.pop(0)
+
+    monkeypatch.setattr(webview.Profiles, "get", with_card)
+    monkeypatch.setattr(webview.QInputDialog, "getItem", choose)
+    Site(name="work", url=card_site.url).save()
+    w = MainWindow(project)
+    w.show()
+    w.open_site("work")
+    try:
+        until(lambda: asked and js(w, "document.body.innerText") == "No certificate")
+        # Only the certificate meant for signing in is offered, not the e-mail one.
+        assert len(asked[0]) == 1 and "DOE.JANE (smart card sign-in)" in asked[0][0]
+        talk = w.browser.web.conversation
+        w.browser.retry.click()
+        until(lambda: w.report.get("input") == "found")
+        assert len(asked) == 2 and w.browser.web.conversation is talk
+    finally:
+        w.close()
+        w.deleteLater()
+
+
+def test_copy_and_paste(make, server, project):
+    w = make(open_in="copy")
+    clipboard = QApplication.clipboard()
+    until(lambda: w.report.get("input") == "found")
+    w.send("Change a.vhd")
+    until(lambda: w.assistant._copy_card)
+    assert "Change a.vhd" in clipboard.text()
+    w.assistant.use_button.click()  # nothing new was copied yet
+    assert "Copy the AI's reply" in log_text(w) and w._busy
+    clipboard.setText(EDIT)  # a reply with a tool call is taken without a click
+    until(lambda: w.assistant.approval)
+    w.assistant.allow_button.click()
+    until(lambda: "Result 2, edit_file" in clipboard.text())
+    assert b'"<b>" & d' in (project / "a.vhd").read_bytes()
+    clipboard.setText("All done.")
+    spin(0.3)
+    assert w._busy
+    w.assistant.use_button.click()
+    until(lambda: not w._busy)
+    assert "All done." in log_text(w) and "~~~~" not in log_text(w)
+    assert server.received == []
+
+
+def test_open_in_is_remembered(make):
+    w = make(open_in="copy")
+    w.browser.place.setCurrentIndex(w.browser.place.findData("app"))
+    w._move_site()
+    assert load_site("fake").open_in == "app" and w.browser.tabs()
+    until(lambda: w.report.get("input") == "found")
 
 
 # --- editor -----------------------------------------------------------------------------

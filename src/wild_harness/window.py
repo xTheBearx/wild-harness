@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import html
+import re
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QUrl
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QLineEdit,
     QMainWindow,
@@ -19,13 +21,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )  # fmt: skip
+from shiboken6 import delete
 
 from .assistant import AssistantPanel
 from .backend import Approval, Backend
 from .chat import LABELS
 from .dialogs import AddSite, Settings
 from .editor import EditorPane
-from .sites import Site, SiteError, home, load_site, site_names
+from .sites import PLACES, Site, SiteError, home, load_site, site_names
 from .theme import Combo, Dot, app_icon, button, close_button, label, panel, row
 from .ui import clean
 from .webview import Profiles, WebTab
@@ -45,6 +48,17 @@ LATER = {
 }
 
 
+ELSEWHERE = {
+    "edge": "This website is open in its own Edge window.\n\n"
+    "Sign in there, and keep that window open. Everything else works the same from here.",
+    "extension": "This website is open in your everyday browser.\n\n"
+    "Press Allow there to connect. That gives this program access to the whole browser,\n"
+    "with everything you are signed in to. It uses only this website's tab.",
+    "copy": "You carry the messages: paste each one into the AI's chat, then copy its reply.\n\n"
+    "Open the website in any browser and start a new chat there. Then type your request here.",
+}
+
+
 class BrowserPane(QWidget):
     """The website's tabs, with the strip that shows which of its parts are known."""
 
@@ -61,7 +75,13 @@ class BrowserPane(QWidget):
         self.tab_row.setLayout(row(self.bar, self.plus, None, spacing=6))
         self.address = QLineEdit()
         self.address.returnPressed.connect(self._go)
-        self.other = button("Open in Edge instead")
+        keep = self.address.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)  # so "Open in" stays where it is
+        self.address.setSizePolicy(keep)
+        self.place = Combo()
+        for key, name in PLACES.items():
+            self.place.addItem(name, key)
+        self.retry = button("Retry card")
         self.back = button("Back", lambda: self.web and self.web.back())
         self.reload = button("Reload", lambda: self.web and self.web.reload())
         self.detect = button("Detect again")
@@ -75,29 +95,32 @@ class BrowserPane(QWidget):
             pick.setCheckable(True)
             self.parts[part] = (light, state, pick)
             strip.append(row(light, label(name, strong=True), state, pick, spacing=7))
-        self.elsewhere = label(
-            "This website is open in a separate browser window.\n\n"
-            "Keep that window open. Everything else works the same from here.",
-            dim=True,
-        )
+        self.elsewhere = label(dim=True)
         self.elsewhere.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.visit = button("Open the website")
+        away = QWidget(objectName="centre")
+        away.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)  # the editor is behind it
+        column = QVBoxLayout(away)
+        column.addStretch(1)
+        column.addWidget(self.elsewhere)
+        column.addWidget(self.visit, alignment=Qt.AlignmentFlag.AlignCenter)
+        column.addStretch(1)
         views = QWidget()
         self.views = QStackedLayout(views)
         self.stack = QStackedLayout()
         self.stack.addWidget(views)
-        self.stack.addWidget(self.elsewhere)
+        self.stack.addWidget(away)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.tab_row)
         layout.addWidget(
-            panel("strip", row(self.back, self.reload, self.address, self.other,
-                               margins=(10, 8, 10, 8)))
+            panel("strip", row(self.back, self.reload, self.retry, self.address,
+                               label("Open in", dim=True), self.place, margins=(10, 8, 10, 8)))
         )  # fmt: skip
-        layout.addWidget(
-            panel("strip", row(*strip, None, self.outlines, self.detect,
-                               margins=(12, 8, 12, 8), spacing=20))
-        )  # fmt: skip
+        self.strip = panel("strip", row(*strip, None, self.outlines, self.detect,
+                                        margins=(12, 8, 12, 8), spacing=20))  # fmt: skip
+        layout.addWidget(self.strip)
         layout.addLayout(self.stack, 1)
 
     @property
@@ -150,12 +173,36 @@ class BrowserPane(QWidget):
         self.address.setText(self.web.url().toDisplayString() if self.web else "")
         self.address.setCursorPosition(0)
 
-    def set_window_mode(self, separate: bool) -> None:
-        self.stack.setCurrentIndex(1 if separate else 0)
-        self.tab_row.setVisible(not separate)
-        self.other.setText("Show it here" if separate else "Open in Edge instead")
+    def set_place(self, place: str) -> None:
+        here = place == "app"
+        self.place.setCurrentIndex(self.place.findData(place))
+        self.stack.setCurrentIndex(0 if here else 1)
+        self.elsewhere.setText(ELSEWHERE.get(place, ""))
+        self.visit.setVisible(place == "copy")
+        self.strip.setVisible(place != "copy")
+        self.tab_row.setVisible(here)
+        self.retry.setVisible(place != "copy")
+        self.retry.setText("Retry card" if here else "Reopen")
+        self.retry.setToolTip(
+            "Ask for your smart card or certificate again" if here else "Connect to it again"
+        )
         for widget in (self.back, self.reload, self.address):
-            widget.setEnabled(not separate)
+            widget.setVisible(here)
+
+    def retry_card(self, site: Site) -> None:
+        """Open the site's tabs again so that the browser asks for a certificate again."""
+        tabs = self.tabs()
+        urls = [
+            t.url().toString() if t.url().host() in site.hosts and t.title() else site.url
+            for t in tabs
+        ]
+        for popup in self.window().findChildren(QDialog, "popup"):
+            delete(popup)
+        for tab in tabs:
+            tab.drop_page()
+        profile = self.profiles.renew(site.name)
+        for tab, url in zip(tabs, urls, strict=True):
+            tab.open(profile, url)
 
     def show_report(self, report: dict) -> None:
         for part, (light, state, _) in self.parts.items():
@@ -181,7 +228,8 @@ class MainWindow(QMainWindow):
         self.report: dict = {}
         self._picking = ""
         self._busy = False
-        self._window_talk = None  # the conversation when the site has its own window
+        self._away_talk = None  # the conversation when the site is not in this window
+        self._copied = ""  # the message the user is to paste into the website
 
         self.backend = Backend()
         self.editor = EditorPane()
@@ -273,7 +321,9 @@ class MainWindow(QMainWindow):
         browser, backend, panel_ = self.browser, self.backend, self.assistant
         browser.bar.currentChanged.connect(self._tab_changed)
         browser.plus.clicked.connect(self.new_chat)
-        browser.other.clicked.connect(self._switch_window)
+        browser.place.activated.connect(self._move_site)
+        browser.retry.clicked.connect(self._retry)
+        browser.visit.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.site.url)))
         browser.detect.clicked.connect(backend.detect_again)
         browser.outlines.toggled.connect(backend.set_outlines)
         for part, (_, _, pick) in browser.parts.items():
@@ -286,6 +336,8 @@ class MainWindow(QMainWindow):
         panel_.allow.connect(self._allow)
         panel_.always.connect(self._always)
         panel_.decline.connect(self._decline)
+        panel_.use_copied.connect(lambda: self._use_copied(True))
+        panel_.copy_again.connect(lambda: self._copy(self._copied))
 
         backend.said.connect(panel_.add_said)
         backend.did.connect(self._did)
@@ -294,6 +346,8 @@ class MainWindow(QMainWindow):
         backend.asked.connect(self._asked)
         backend.answered.connect(self._answered)
         backend.send_wanted.connect(self._press_send)
+        backend.copied.connect(self._copy)
+        backend.copied_wanted.connect(self._want_copied)
         backend.working.connect(self._working)
         backend.surveyed.connect(self._surveyed)
         backend.picking.connect(self._picking_changed)
@@ -375,12 +429,12 @@ class MainWindow(QMainWindow):
         self.sites.setCurrentText(name)
         for tab in self.browser.tabs():
             self._drop_tab(tab)
-        if self._window_talk:
-            self.assistant.close_conversation(self._window_talk)
-            self._window_talk = None
-        self.browser.set_window_mode(self.site.window)
-        if self.site.window:
-            self._window_talk = self.assistant.open_conversation()
+        if self._away_talk:
+            self.assistant.close_conversation(self._away_talk)
+            self._away_talk = None
+        self.browser.set_place(self.site.open_in)
+        if self.site.open_in != "app":
+            self._away_talk = self.assistant.open_conversation()
             self.report = {}
             self.backend.set_site(self.site, None)
             self._check()
@@ -392,9 +446,9 @@ class MainWindow(QMainWindow):
     def new_chat(self) -> None:
         if self._busy or not self.site:
             return
-        if self.site.window:
-            self.assistant.close_conversation(self._window_talk)
-            self._window_talk = self.assistant.open_conversation()
+        if self.site.open_in != "app":
+            self.assistant.close_conversation(self._away_talk)
+            self._away_talk = self.assistant.open_conversation()
             self._working(True)
             self.backend.new_window_tab()
         else:
@@ -449,10 +503,20 @@ class MainWindow(QMainWindow):
             if dialog.mcp_changed:
                 self.backend.reload_servers()
 
-    def _switch_window(self) -> None:
-        if self.site:
-            self.site.window = not self.site.window
+    def _move_site(self) -> None:
+        place = self.browser.place.currentData()
+        if self.site and place != self.site.open_in:
+            self.site.open_in = place
             self.site.save()
+            self.open_site(self.site.name)
+
+    def _retry(self) -> None:
+        if not self.site:
+            return
+        if self.site.open_in == "app":
+            self.browser.retry_card(self.site)
+            self._tab_changed()
+        else:
             self.open_site(self.site.name)
 
     def _site_found(self, site: Site) -> None:
@@ -480,6 +544,11 @@ class MainWindow(QMainWindow):
                 f"The browser is on {r['host'] or 'an empty page'}. If you are signing in, carry "
                 "on there. If this is the chat page, press Pick for the message box."
             )
+            if self.site.open_in == "app" and r["host"].endswith("microsoftonline.com"):
+                problem += (
+                    ' For a work account, set "Open in" on the Browser tab to Separate Edge '
+                    "window: this window cannot show that the PC is your company's."
+                )
         elif r["input"] != "found":
             problem = (
                 "The message box was not found. Sign in on the Browser tab if needed, or press "
@@ -525,7 +594,7 @@ class MainWindow(QMainWindow):
         self._busy = busy
         self.assistant.set_busy(busy)
         for widget in (self.projects, self.browse, self.sites, self.add, self.settings,
-                       self.browser.other, self.browser.tab_row):  # fmt: skip
+                       self.browser.place, self.browser.retry, self.browser.tab_row):  # fmt: skip
             widget.setEnabled(not busy)
         self.editor.reload_unchanged()
         if busy:
@@ -588,6 +657,35 @@ class MainWindow(QMainWindow):
             self._say("Waiting for you to press send on the page")
         else:
             self._say("Waiting for the AI")
+
+    # --- copy and paste ---------------------------------------------------------------
+
+    def _copy(self, text: str) -> None:
+        self._copied = text
+        QGuiApplication.clipboard().setText(text)
+
+    def _want_copied(self, wanted: bool) -> None:
+        self.assistant.show_copied(wanted)
+        changed = QGuiApplication.clipboard().dataChanged
+        if wanted:
+            self._say("Waiting for you to copy the AI's reply")
+            changed.connect(self._clipboard_changed)
+        else:
+            changed.disconnect(self._clipboard_changed)
+
+    def _clipboard_changed(self) -> None:
+        # A finished tool call can only be the reply. Anything else waits for the button.
+        text = QGuiApplication.clipboard().text()
+        if "@@tool" in text and re.search(r"(?m)^\W*@@end", text):
+            self._use_copied(False)
+
+    def _use_copied(self, asked: bool) -> None:
+        text = QGuiApplication.clipboard().text()
+        own, found = ("".join(t.split()) for t in (self._copied, text))
+        if found and not (own and own[:200] in found):
+            self.backend.use_copied(text)
+        elif asked:
+            self.assistant.add_problem("Copy the AI's reply on the website first.", False)
 
     # --- window -----------------------------------------------------------------------
 

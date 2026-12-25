@@ -90,12 +90,15 @@ class AssistantPanel(QFrame):
     allow = Signal(object)
     always = Signal(object)
     decline = Signal(object, str)
+    use_copied = Signal()
+    copy_again = Signal()
 
     def __init__(self) -> None:
         super().__init__(objectName="assistant")
         self.approval: Approval | None = None
         self._card: QWidget | None = None
         self._send_card: QWidget | None = None
+        self._copy_card: QWidget | None = None
         self._busy = False
         self._problem = ""
 
@@ -220,6 +223,24 @@ class AssistantPanel(QFrame):
             text.setWordWrap(True)
             title = label("Message ready in the browser", strong=True)
             self._send_card = self._add(self._boxed("card", title, text))
+
+    def show_copied(self, wanted: bool) -> None:
+        if self._copy_card:
+            self._copy_card.deleteLater()
+            self._copy_card = None
+        if wanted:
+            text = label(
+                "Paste it into the AI's chat and send it. When the AI has finished, copy its "
+                "whole reply with the website's copy button.",
+                dim=True,
+            )
+            text.setWordWrap(True)
+            self.use_button = button("Use the copied reply", self.use_copied.emit, primary=True)
+            again = button("Copy message again", self.copy_again.emit)
+            title = label("Message copied", strong=True)
+            self._copy_card = self._add(
+                self._boxed("card", title, text, row(self.use_button, None), row(again, None))
+            )
 
     # --- request box ------------------------------------------------------------------
 

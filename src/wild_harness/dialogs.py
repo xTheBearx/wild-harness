@@ -80,6 +80,9 @@ class AddSite(_Dialog):
         form = QFormLayout()
         form.addRow("Name", self.name)
         form.addRow("Address", self.url)
+        self.work = QCheckBox("I sign in with a smart card or my Windows work account")
+        self.work.setToolTip("The website then opens in its own Edge window")
+        form.addRow("", self.work)
         self.body.addLayout(form)
         self.body.addWidget(
             _wrapped(
@@ -96,7 +99,11 @@ class AddSite(_Dialog):
         if name in site_names():
             raise ValueError(f"There is already a website named {name}.")
         url = self.url.text().strip()
-        self.site = Site(name=name, url=url if "://" in url else f"https://{url}")
+        self.site = Site(
+            name=name,
+            url=url if "://" in url else f"https://{url}",
+            open_in="edge" if self.work.isChecked() else "app",
+        )
         self.site.save()
 
 

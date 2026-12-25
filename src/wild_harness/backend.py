@@ -17,8 +17,16 @@ from PySide6.QtCore import QObject, Signal
 
 from .agent import Agent
 from .chat import Chat
-from .driver import BrowserError, Driver, PageBusy, TabClosed, WindowDriver
+from .driver import (
+    BrowserError,
+    Driver,
+    ExtensionDriver,
+    PageBusy,
+    TabClosed,
+    WindowDriver,
+)
 from .mcp_client import McpTools
+from .paste import PasteChat, PasteDriver
 from .sites import Site, home
 from .tools import ToolError
 
@@ -43,6 +51,8 @@ class Backend(QObject):
     working = Signal(bool)
     surveyed = Signal(object)  # which parts of the page are known, see Chat.survey
     picking = Signal(str)  # the part being picked, or ""
+    copied = Signal(str)  # a message for the user to paste into the website
+    copied_wanted = Signal(bool)  # the user must copy the reply, or no longer has to
     site_changed = Signal(object)  # a Site with newly found parts
     servers = Signal(str)
 
@@ -59,6 +69,7 @@ class Backend(QObject):
         self._pick: asyncio.Task | None = None
         self._watch: asyncio.Task | None = None
         self._chats: dict[Driver, Chat] = {}  # one for each browser tab
+        self._opening: asyncio.Task | None = None
         self._mcp_task: asyncio.Task | None = None
         self._mcp_stop = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -93,7 +104,7 @@ class Backend(QObject):
             self._submit(self._set_project(self.agent.project))
 
     def set_site(self, site: Site | None, driver: Driver | None) -> None:
-        """Use a site in one tab of the built-in browser, or in a separate window (None)."""
+        """Use a site in one tab of the built-in browser, or elsewhere (None)."""
         self._submit(self._set_site(copy.deepcopy(site), driver))
 
     def update_site(self, site: Site) -> None:
@@ -117,11 +128,14 @@ class Backend(QObject):
     def new_window_tab(self) -> None:
         async def work() -> None:
             await self.chat.driver.new_tab()
-            self.chat = Chat(self.chat.site, self.chat.driver, self)
+            self.chat = type(self.chat)(self.chat.site, self.chat.driver, self)
             self.agent.chat = self.chat
             await self._watch_chat()
 
         self._submit(self._start(work))
+
+    def use_copied(self, text: str) -> None:
+        self.loop.call_soon_threadsafe(lambda: self.chat.take(text))
 
     def stop(self) -> None:
         self.loop.call_soon_threadsafe(lambda: self._turn and self._turn.cancel())
@@ -175,6 +189,12 @@ class Backend(QObject):
     def press_send(self, wanted: bool) -> None:
         self.send_wanted.emit(wanted)
 
+    def copy(self, text: str) -> None:
+        self.copied.emit(text)
+
+    def want_copied(self, wanted: bool) -> None:
+        self.copied_wanted.emit(wanted)
+
     def found(self) -> None:
         self.site_changed.emit(copy.deepcopy(self.chat.site))
 
@@ -227,6 +247,7 @@ class Backend(QObject):
             self._mcp_task = self.mcp = None
 
     async def _set_site(self, site: Site | None, driver: Driver | None) -> None:
+        await self._cancel(self._opening)  # it may be waiting for the user
         async with self._lock:
             await self._cancel(self._watch)
             old, self.chat = self.chat, None
@@ -235,9 +256,17 @@ class Backend(QObject):
             if site is None:
                 return
             if driver is None:
-                driver = WindowDriver(site)
-                await driver.start()
-            self.chat = self._chats.setdefault(driver, Chat(site, driver, self))
+                kinds = {"extension": ExtensionDriver, "copy": PasteDriver}
+                driver = kinds.get(site.open_in, WindowDriver)(site)
+                if site.open_in == "extension":
+                    self.hint("Press Allow in your browser to connect")
+                self._opening = asyncio.current_task()
+                try:
+                    await driver.start()
+                finally:
+                    self._opening = None
+            kind = PasteChat if isinstance(driver, PasteDriver) else Chat
+            self.chat = self._chats.setdefault(driver, kind(site, driver, self))
             self.chat.site = site  # another tab may have learned more about it
             await self._watch_chat()
 

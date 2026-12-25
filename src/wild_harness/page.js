@@ -163,7 +163,7 @@ window.__wh ??= (() => {
       let at = walker.currentNode.parentElement;
       if (at.closest("script, style, textarea") || layer?.contains(at) || box?.contains(at)) continue;
       at = at.closest("pre") ?? at;
-      const WHOLE = /^@@tool[ \t\u00a0]+\S+[^]*?^@@end\s*$/m;
+      const WHOLE = /^[ \t]*@@tool[ \t\u00a0]+\S+[^]*?^[ \t]*@@end\s*$/m;
       for (let i = 0; i < 4 && !WHOLE.test(at.innerText) && at.parentElement && at.parentElement !== document.body && !(box && at.parentElement.contains(box)); i++) at = at.parentElement;
       const call = at.innerText.match(WHOLE);
       if (call && !sent.includes(squash(call[0]))) found.set(at, {at, text: at.innerText});

@@ -90,21 +90,54 @@ sometimes get file names wrong, so use the largest one your computer runs well.
 
 ## Signing in
 
-wild-harness never sees or stores passwords, PINs or codes. Each website has its own browser
-profile, separate from your everyday browser.
+wild-harness never sees or stores passwords, PINs or codes. **Open in**, on the Browser tab,
+sets where a website is used:
 
-| Method | Browser tab | Open in Edge instead |
+| Open in | What it is | Use it for |
 | --- | --- | --- |
-| Password and code | Yes | Yes |
-| Smart card, client certificate | Asks which certificate to use | Yes |
-| USB security key | Asks for PIN and touch | Yes |
-| Windows Hello | Uncertain | Yes |
-| Windows account (Kerberos/NTLM) | Set "Windows sign-in hosts" in Settings, then restart | Same |
-| Windows account (Microsoft Entra) | Not automatic | Yes |
+| This window | The built-in browser, with its own profile for each website | Websites with a password, or none |
+| Separate Edge window | Edge (or Chrome) with its own profile for each website | **Smart cards and work accounts** |
+| My everyday Edge | The browser you already use, through an extension | When the separate window is blocked |
+| Copy and paste | You carry the messages; any browser | When everything else is blocked |
 
-**Open in Edge instead** uses a separate Edge (or Chrome) window for that site; everything else
-works the same. While that window is open, other programs on your computer could connect to it.
-None of these sign-in methods has been tried on a real site yet.
+### Smart cards
+
+When you add a website, tick **I sign in with a smart card or my Windows work account**. It then
+opens in the separate Edge window. Insert the card, choose the certificate, and enter your PIN
+when Windows asks. Take as long as you need.
+
+If the card was not in, or you pressed Cancel, the browser remembers that and does not ask again.
+Press **Reopen** (or **Retry card** in the built-in browser) to be asked again.
+
+### What works where
+
+| Method | This window | Separate Edge window | My everyday Edge |
+| --- | --- | --- | --- |
+| Smart card, client certificate | Yes | Yes | Yes |
+| Password and code | Yes | Yes | Yes |
+| USB security key | Asks for PIN and touch | Yes | Yes |
+| Windows Hello | Uncertain | Yes | Yes |
+| Windows account (Kerberos/NTLM) | Set "Windows sign-in hosts" in Settings, then restart | Same | As usual |
+| Work account (Microsoft Entra) that needs a company PC | No | Yes, once that Edge profile is signed in | Yes |
+
+Smart card sign-in was tested on Linux: with a software card in the two Edge ways (using Chromium),
+and with certificate files in this window. On Windows, none of these has been
+tried on a real site yet.
+
+### If your company blocks it
+
+Many companies turn off remote debugging, which the separate window needs; wild-harness says so if
+that is the case. Then there are two other ways:
+
+- **My everyday Edge** needs Microsoft's [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm).
+  Press Allow in Edge each time it connects. The extension warns that this opens your whole browser
+  to the program, with everything you are signed in to. wild-harness uses only the website's tab.
+- **Copy and paste** needs nothing installed. Paste each message into the chat, then copy the reply
+  with the website's copy button. A reply that uses a tool is picked up as soon as you copy it.
+
+Ask your IT department before using this with a company website, and don't work around a block.
+
+While the separate window is open, other programs on your computer could connect to it.
 
 **Treat the folder `.wild-harness` in your home folder like a password**: it holds your
 signed-in sessions.

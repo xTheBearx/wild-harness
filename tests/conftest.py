@@ -1,4 +1,7 @@
 import os
+import shutil
+import ssl
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +12,9 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 if hasattr(os, "geteuid") and os.geteuid() == 0:
     os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")  # Chromium refuses root otherwise
+
+# The test sites use a certificate made for the tests.
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--ignore-certificate-errors")
 
 PAGE = Path(__file__).with_name("chat.html").read_bytes()
 
@@ -66,10 +72,15 @@ def server():
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path.startswith("/framed"):
-                port = self.server.server_port
-                self._send(f'<iframe width=700 height=400 src="http://localhost:{port}/">'.encode(),
-                           "text/html")  # fmt: skip
+            port = self.server.server_port
+            if self.path.startswith(("/framed", "/nested")):
+                inner = "framed" if self.path.startswith("/nested") else ""
+                host = "127.0.0.1" if inner else "localhost"
+                src = f"http://{host}:{port}/{inner}"
+                self._send(f'<iframe width=750 height=450 src="{src}">'.encode(), "text/html")
+            elif self.path.startswith("/slow"):
+                self.server.go_on.wait(40)  # like a page waiting for a smart card's PIN
+                self._send(PAGE, "text/html")
             elif self.path.startswith("/login"):
                 self._send(b"<textarea></textarea><input type=password>", "text/html")
             else:
@@ -86,7 +97,64 @@ def server():
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.received, httpd.replies, httpd.delay = [], [], 0
+    httpd.go_on = threading.Event()
     httpd.url = f"http://127.0.0.1:{httpd.server_port}/"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield httpd
+    httpd.go_on.set()
+    httpd.shutdown()
+
+
+@pytest.fixture
+def card_site(tmp_path):
+    """A site that signs people in by certificate, and the certificates of a work badge."""
+    if not shutil.which("openssl"):
+        pytest.skip("needs openssl")
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def issue(name, subject, *lines):
+        (tmp_path / "ext").write_text("\n".join(lines))
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key",
+                "-out", "csr", "-subj", subject)  # fmt: skip
+        openssl("x509", "-req", "-in", "csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                "-CAcreateserial", "-days", "30", "-extfile", "ext",
+                "-out", f"{name}.pem")  # fmt: skip
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
+            "-out", "ca.pem", "-subj", "/CN=Test CA")  # fmt: skip
+    issue("server", "/CN=localhost", "subjectAltName=DNS:localhost")
+    issue("mail", "/CN=DOE.JANE", "extendedKeyUsage=emailProtection")
+    issue("card", "/CN=DOE.JANE", "extendedKeyUsage=clientAuth,1.3.6.1.4.1.311.20.2.2")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = PAGE if self.connection.getpeercert() else b"<h1>No certificate</h1>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        def finish_request(self, request, address):
+            try:
+                request = context.wrap_socket(request, server_side=True)
+                super().finish_request(request, address)
+                request.unwrap()
+            except OSError:
+                pass  # the browser hung up, to ask the user
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "server.pem", tmp_path / "server.key")
+    context.load_verify_locations(tmp_path / "ca.pem")
+    context.verify_mode = ssl.CERT_OPTIONAL
+    httpd = Server(("127.0.0.1", 0), Handler)
+    httpd.url = f"https://localhost:{httpd.server_port}/"
+    httpd.badge = [(tmp_path / f"{n}.pem", tmp_path / f"{n}.key") for n in ("mail", "card")]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
