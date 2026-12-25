@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from .driver import BrowserError, Driver, PageBusy
 from .protocol import OWN_TEXT, incomplete
 from .sites import BUILTIN, Site
+from .tools import Change
 
 LABELS = {"input": "Message box", "send": "Send button", "reply": "Reply text"}
 
@@ -35,6 +36,8 @@ class Chat:
         self._message = ""
         self._sent: list[str] = []  # the start of each message sent in this chat
         self.introduced = False  # the AI has been given its instructions in this chat
+        self.shown: dict[str, str] = {}  # attached files, as the AI last got them whole
+        self.switched: list[Change] = []  # undone or made again since the last request
 
     @property
     def _selectors(self) -> dict:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import html
+import re
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QTextOption
+from PySide6.QtCore import QSize, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtGui import QTextCursor, QTextOption
 from PySide6.QtWidgets import (
+    QCompleter,
     QFrame,
     QPlainTextEdit,
     QScrollArea,
@@ -17,8 +19,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )  # fmt: skip
 
+from .attach import Part
 from .backend import Approval
-from .theme import Dot, button, code_font, label, panel, row
+from .theme import Dot, button, close_button, code_font, label, panel, row
+from .tools import Change
 from .ui import clean
 
 
@@ -45,14 +49,106 @@ class TextBlock(QTextEdit):
 
 
 class AskBox(QPlainTextEdit):
+    """The request. Typing @ suggests project files to send along."""
+
     submitted = Signal()
+    naming = Signal()  # an @ was typed, so the list of files is wanted
+
+    def __init__(self, **options) -> None:
+        super().__init__(**options)
+        self._names = QStringListModel(self)
+        self.completer = QCompleter(self._names, self)
+        self.completer.setWidget(self)
+        self.completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.completer.popup().setObjectName("names")
+        self.completer.activated[str].connect(self._insert)
+        self._started = False
+        self.textChanged.connect(self._suggest)
+
+    def set_names(self, names: list[str]) -> None:
+        if names != self._names.stringList():
+            self._names.setStringList(names)
+            self._suggest()
+
+    def _typed(self) -> str | None:
+        """What stands between an @ and the cursor."""
+        cursor = self.textCursor()
+        before = cursor.block().text()[: cursor.positionInBlock()]
+        found = re.search(r'(?:^|[\s(,])@("[^"]*|[^\s"@()]*)$', before)
+        return found[1] if found else None
+
+    def _suggest(self) -> None:
+        typed = self._typed()
+        if typed is None:
+            self._started = False
+            self.completer.popup().hide()
+            return
+        if not self._started:
+            self._started = True
+            self.naming.emit()
+        name = typed.lstrip('"')
+        self.completer.setCompletionPrefix(name)
+        if not self.completer.completionCount() or self.completer.currentCompletion() == name:
+            self.completer.popup().hide()
+            return
+        area = self.cursorRect()
+        area.setLeft(0)
+        area.setWidth(self.width())
+        self.completer.complete(area)
+        self.completer.popup().setCurrentIndex(self.completer.completionModel().index(0, 0))
+
+    def _insert(self, name: str) -> None:
+        typed = self._typed()
+        if typed is not None:
+            cursor = self.textCursor()
+            back, keep = QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.KeepAnchor
+            cursor.movePosition(back, keep, len(typed))
+            cursor.insertText(f'"{name}" ' if " " in name else f"{name} ")
 
     def keyPressEvent(self, event) -> None:
         enter = event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-        if enter and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+        if self.completer.popup().isVisible() and (enter or event.key() == Qt.Key.Key_Tab):
+            event.ignore()  # it chooses the suggestion
+        elif enter and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             self.submitted.emit()
         else:
             super().keyPressEvent(event)
+
+
+class ChangesCard(QFrame):
+    """The files a turn changed, each with a button to undo that."""
+
+    switch = Signal(object)  # the changes to undo, or to make again
+
+    def __init__(self, changes: list[Change]) -> None:
+        super().__init__(objectName="changes")
+        self.changes = changes
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 9, 12, 10)
+        layout.setSpacing(7)
+        layout.addWidget(label("Files changed", strong=True))
+        self.rows = []
+        for change in changes:
+            name = TextBlock("")
+            undo = button("Undo", lambda change=change: self.switch.emit([change]))
+            self.rows.append((name, undo))
+            layout.addLayout(row(name, undo))
+        self.every = button("Undo all", lambda: self.switch.emit(self._next()))
+        self.every.setVisible(len(changes) > 1)
+        layout.addLayout(row(self.every, None))
+        self.refresh()
+
+    def _next(self) -> list[Change]:
+        return [c for c in self.changes if not c.undone] or self.changes
+
+    def refresh(self) -> None:
+        for change, (name, undo) in zip(self.changes, self.rows, strict=True):
+            what = "undone" if change.undone else "new" if change.before is None else ""
+            name.setPlainText(clean(change.name) + (f" ({what})" if what else ""))
+            name.setToolTip(html.escape(clean(str(change.path))))
+            undo.setText("Redo" if change.undone else "Undo")
+        self.every.setText("Redo all" if all(c.undone for c in self.changes) else "Undo all")
 
 
 class Conversation(QScrollArea):
@@ -92,6 +188,7 @@ class AssistantPanel(QFrame):
     decline = Signal(object, str)
     use_copied = Signal()
     copy_again = Signal()
+    switch = Signal(object, object)  # a ChangesCard, and which of its changes to undo or redo
 
     def __init__(self) -> None:
         super().__init__(objectName="assistant")
@@ -101,6 +198,7 @@ class AssistantPanel(QFrame):
         self._copy_card: QWidget | None = None
         self._busy = False
         self._problem = ""
+        self.parts: list[Part] = []  # what goes along with the next request
 
         self.conversations = QStackedWidget()
 
@@ -110,6 +208,8 @@ class AssistantPanel(QFrame):
         self.ask = AskBox(objectName="ask")
         self.ask.setFixedHeight(76)
         self.ask.submitted.connect(self._submit)
+        self.tags = QVBoxLayout()
+        self.tags.setSpacing(5)
         self.servers = label("MCP: 0 servers", dim=True)
         self.stop_button = button("Stop", self.stop.emit)
         self.send_button = button("Send", self._submit, primary=True)
@@ -120,6 +220,7 @@ class AssistantPanel(QFrame):
         layout.addLayout(row(label("Assistant", strong=True), None, self.reset))
         layout.addWidget(self.conversations, 1)
         layout.addWidget(self.notice)
+        layout.addLayout(self.tags)
         layout.addWidget(self.ask)
         layout.addLayout(row(self.servers, None, self.stop_button, self.send_button))
         self.setMinimumWidth(270)
@@ -177,6 +278,11 @@ class AssistantPanel(QFrame):
         if can_read:
             layout.addLayout(row(button("Read latest reply", self.read_again.emit), None))
         self._add(line)
+
+    def add_changes(self, changes: list[Change]) -> None:
+        card = ChangesCard(changes)
+        card.switch.connect(lambda which: self.switch.emit(card, which))
+        self._add(card)
 
     # --- approvals --------------------------------------------------------------------
 
@@ -246,6 +352,8 @@ class AssistantPanel(QFrame):
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
+        for card in self.findChildren(ChangesCard):
+            card.setEnabled(not busy)
         self._refresh()
 
     def set_problem(self, text: str) -> None:
@@ -264,8 +372,36 @@ class AssistantPanel(QFrame):
         self.ask.setPlaceholderText(
             "Or type what to do instead, and press Send"
             if answering
-            else "Describe what you want done in this project"
+            else "Say what to do with it"
+            if self.parts
+            else "Describe what you want done in this project. Type @ to send a file along"
         )
+
+    def add_part(self, part: Part) -> None:
+        if part not in self.parts:
+            self._set_parts([*self.parts, part])
+        self.ask.setFocus()
+
+    def take_parts(self) -> list[Part]:
+        parts = self.parts
+        self._set_parts([])
+        return parts
+
+    def _set_parts(self, parts: list[Part]) -> None:
+        self.parts = parts
+        while item := self.tags.takeAt(0):
+            item.widget().hide()
+            item.widget().deleteLater()
+        for part in parts:
+            name = label(clean(part.title))
+            name.setToolTip(html.escape(clean(str(part.path))))
+            name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            drop = close_button(
+                lambda part=part: self._set_parts([p for p in self.parts if p is not part]),
+                "Do not send this",
+            )
+            self.tags.addWidget(panel("part", row(name, drop, margins=(10, 3, 5, 3))))
+        self._refresh()
 
     def _submit(self) -> None:
         text = self.ask.toPlainText().strip()
@@ -273,6 +409,8 @@ class AssistantPanel(QFrame):
             return
         if self.approval:
             self.ask.clear()
+            # An answer carries no files, but the AI can read what it is pointed to.
+            text += "".join(f"\nSee {part.title}." for part in self.take_parts())
             self.add_you(text)
             self.decline.emit(self.approval, text)
         else:

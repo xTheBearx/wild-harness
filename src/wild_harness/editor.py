@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )  # fmt: skip
 
+from .attach import Part
 from .highlight import Highlighter, language_for
 from .theme import C, badge, button, close_button, code_font, label, panel, row
 from .tools import decode
@@ -115,10 +116,13 @@ class CodeView(QPlainTextEdit):
 class FileEditor(CodeView):
     """One open file. Encoding and line endings are kept as they were."""
 
+    asked_about = Signal()
+
     def __init__(self, path: Path) -> None:
         super().__init__(path)
         self.encoding, self.newline, self.disk = "utf-8", "\n", b""
         self.cursorPositionChanged.connect(self._mark_line)
+        self._opened = False
         self.load()
 
     def load(self) -> None:
@@ -133,13 +137,44 @@ class FileEditor(CodeView):
         self.disk = data
         spot = self.textCursor().position()
         scroll = self.verticalScrollBar().value()
-        self.setPlainText(text)
+        self._show(text.replace("\r\n", "\n"))
         cursor = self.textCursor()
         cursor.setPosition(min(spot, self.document().characterCount() - 1))
         self.setTextCursor(cursor)
         self.verticalScrollBar().setValue(scroll)
         self.document().setModified(False)
         self._mark_line()
+
+    def _show(self, text: str) -> None:
+        """Replace only the lines that differ, so that Ctrl+Z can bring the old ones back."""
+        old, new = self.document().toRawText().split("\u2029"), text.split("\n")
+        if self._opened and old != new:
+            most = min(len(old), len(new)) - 1
+            top = next((i for i in range(most) if old[i] != new[i]), most)
+            most -= top
+            end = next((i for i in range(most) if old[-1 - i] != new[-1 - i]), most)
+            cursor = QTextCursor(self.document().findBlockByNumber(top))
+            last = self.document().findBlockByNumber(len(old) - end - 1)
+            keep = QTextCursor.MoveMode.KeepAnchor
+            cursor.setPosition(last.position() + last.length() - 1, keep)
+            cursor.insertText("\n".join(new[top : len(new) - end]))
+        if not self._opened or self.document().toRawText().split("\u2029") != new:
+            self.setPlainText(text)
+        self._opened = True
+
+    def part(self) -> Part:
+        """The selected lines, or the whole file if nothing is selected."""
+        if not self.textCursor().hasSelection():
+            return Part(self.path)
+        return Part(self.path, self._selected_blocks()[0] + 1, self._selected_lines())
+
+    def contextMenuEvent(self, event) -> None:
+        menu = self.createStandardContextMenu(event.pos())
+        menu.addSeparator()
+        what = "these lines" if self.textCursor().hasSelection() else "this file"
+        menu.addAction(f"Ask the assistant about {what}\tCtrl+L", self.asked_about.emit)
+        menu.exec(event.globalPos())
+        menu.deleteLater()
 
     def encoded(self) -> bytes:
         # toPlainText() would turn no-break spaces into spaces; toRawText() keeps them.
@@ -261,6 +296,7 @@ class Icons(QFileIconProvider):
 
 class EditorPane(QWidget):
     changed = Signal()  # the current file, its position or its saved state changed
+    attach = Signal(object)  # a Part to send along with the next request
 
     def __init__(self) -> None:
         super().__init__()
@@ -330,6 +366,7 @@ class EditorPane(QWidget):
             ("F3", self.find),
             ("Shift+F3", lambda: self.find(back=True)),
             ("Ctrl+/", self._comment),
+            ("Ctrl+L", self._ask_about),
             ("Ctrl+W", lambda: self.close_tab(self.tabs.currentIndex())),
         ):
             shortcut = QShortcut(QKeySequence(keys), self)
@@ -354,10 +391,12 @@ class EditorPane(QWidget):
         if not self.root:
             return
         index = self.tree.indexAt(point)
-        folder = Path(self.model.filePath(index)) if index.isValid() else self.root
-        if not folder.is_dir():
-            folder = folder.parent
+        chosen = Path(self.model.filePath(index)) if index.isValid() else self.root
+        folder = chosen if chosen.is_dir() else chosen.parent
         menu = QMenu(self)
+        if folder is not chosen:
+            menu.addAction("Send along with the request", lambda: self.attach.emit(Part(chosen)))
+            menu.addSeparator()
         for text, make in (("New file...", self._new_file), ("New folder...", self._new_folder)):
             action = QAction(text, menu)
             action.triggered.connect(lambda _=False, make=make: make(folder))
@@ -371,7 +410,7 @@ class EditorPane(QWidget):
             return None
         path = folder / name
         if path.name != name or path.exists():
-            self._warn(f"{name} cannot be created: it exists already or is not a plain name.")
+            self.warn(f"{name} cannot be created: it exists already or is not a plain name.")
             return None
         return path
 
@@ -380,7 +419,7 @@ class EditorPane(QWidget):
             try:
                 path.touch(exist_ok=False)
             except OSError as e:
-                self._warn(str(e))
+                self.warn(str(e))
             else:
                 self.open(path)
 
@@ -389,11 +428,11 @@ class EditorPane(QWidget):
             try:
                 path.mkdir()
             except OSError as e:
-                self._warn(str(e))
+                self.warn(str(e))
 
     # --- files ------------------------------------------------------------------------
 
-    def _warn(self, text: str) -> None:
+    def warn(self, text: str) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, "Wild Harness", text, parent=self)
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.exec()
@@ -416,7 +455,7 @@ class EditorPane(QWidget):
             try:
                 editor = FileEditor(path)
             except OSError as e:
-                self._warn(f"{path.name}: {e}")
+                self.warn(f"{path.name}: {e}")
                 return
             index = self.tabs.addTab(editor, badge(path.suffix, editor.language.key), "")
             self.tabs.setTabToolTip(index, str(path).replace("<", "&lt;"))
@@ -424,6 +463,7 @@ class EditorPane(QWidget):
             self.tabs.tabBar().setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
             editor.document().modificationChanged.connect(lambda *_: self._title(editor))
             editor.cursorPositionChanged.connect(self.changed.emit)
+            editor.asked_about.connect(self._ask_about)
             self._title(editor)
         self.tabs.setCurrentWidget(editor)
         editor.setFocus()
@@ -439,20 +479,20 @@ class EditorPane(QWidget):
             return True
         try:
             on_disk = editor.path.read_bytes() if editor.path.exists() else None
-            if on_disk not in (None, editor.disk) and not self._confirm(
+            if on_disk not in (None, editor.disk) and not self.confirm(
                 f"{editor.path.name} was changed outside the editor. Overwrite it?", "Overwrite"
             ):
                 return False
             editor.save()
         except (OSError, UnicodeEncodeError) as e:
-            self._warn(f"{editor.path.name} was not saved: {e}")
+            self.warn(f"{editor.path.name} was not saved: {e}")
             return False
         return True
 
     def save_all(self) -> bool:
         return all([self.save(e) for e in self.editors() if e.dirty])
 
-    def _confirm(self, text: str, yes: str) -> bool:
+    def confirm(self, text: str, yes: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Question, "Wild Harness", text, parent=self)
         box.setTextFormat(Qt.TextFormat.PlainText)
         accept = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
@@ -482,7 +522,7 @@ class EditorPane(QWidget):
         widget = self.tabs.widget(index)
         if widget is None or widget is self.diff:
             return  # a proposed change closes when it is answered
-        if widget.dirty and not self._confirm(
+        if widget.dirty and not self.confirm(
             f"Close {widget.path.name} and lose its unsaved changes?", "Close without saving"
         ):
             return
@@ -502,6 +542,15 @@ class EditorPane(QWidget):
                     editor.load()
             except OSError:
                 pass  # deleted; keep showing the text so it can be saved again
+
+    def show_disk(self, path: Path) -> None:
+        """Show a file as it is on disk, dropping unsaved changes. Close it if it is gone."""
+        if editor := self.editor_for(path):
+            editor.document().setModified(False)
+            if path.exists():
+                self.reload_unchanged()
+            else:
+                self.close_tab(self.tabs.indexOf(editor))
 
     # --- proposed changes -------------------------------------------------------------
 
@@ -548,6 +597,10 @@ class EditorPane(QWidget):
             editor.moveCursor(move.End if back else move.Start)
             if not editor.find(text, flags):
                 editor.setTextCursor(cursor)
+
+    def _ask_about(self) -> None:
+        if editor := self.current():
+            self.attach.emit(editor.part())
 
     def _comment(self) -> None:
         if editor := self.current():

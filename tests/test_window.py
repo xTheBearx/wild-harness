@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QTabBar
 
 from wild_harness import window as window_module
+from wild_harness.assistant import ChangesCard
 from wild_harness.chat import LABELS
 from wild_harness.dialogs import AddSite, Settings
 from wild_harness.editor import EditorPane, FileEditor
@@ -700,3 +702,133 @@ def test_add_site_and_settings(app, harness_home):
     settings._try()
     assert load_site("work-portal").submit == "auto" and settings.mcp_file.exists()
     assert set(LABELS) <= set(settings.fields)
+
+
+TWO_FILES = (
+    EDIT
+    + """~~~~
+@@tool write_file
+{"path": "tb/a_tb.vhd"}
+@@content
+entity a_tb is
+end entity;
+@@end
+~~~~
+"""
+)
+
+
+def test_undo_what_the_ai_changed(make, server, project, monkeypatch):
+    w = make()
+    teach(w, server)
+    server.replies += [TWO_FILES, "All done.", "I see.", "Fine."]
+    file, new = project / "a.vhd", project / "tb/a_tb.vhd"
+    was = file.read_bytes()
+    w.editor.open(file)
+    editor = w.editor.current()
+    w.send("Wrap q")
+    for name in ("a.vhd", "a_tb.vhd"):
+        until(lambda name=name: w.assistant.approval and name in w.assistant.approval.title)
+        w.assistant.allow_button.click()
+    until(lambda: "All done." in log_text(w) and not w._busy)
+    (card,) = w.findChildren(ChangesCard)
+    assert [n.toPlainText() for n, _ in card.rows] == ["a.vhd", "tb/a_tb.vhd (new)"]
+    now = file.read_bytes()
+
+    # Ctrl+Z reaches back past the AI's change, and Ctrl+Y brings it back.
+    editor.undo()
+    assert editor.encoded() == was and editor.dirty
+    editor.redo()
+    assert editor.encoded() == now and not editor.dirty
+
+    card.every.click()
+    assert file.read_bytes() == was and not new.parent.exists()
+    assert editor.toPlainText() == was.decode().replace("\r\n", "\n") and not editor.dirty
+    assert card.every.text() == "Redo all" and "(undone)" in card.rows[0][0].toPlainText()
+
+    server.received.clear()
+    w.send("Try again")
+    until(lambda: "I see." in log_text(w) and not w._busy)
+    note = "Note: I undid your changes to a.vhd, tb/a_tb.vhd, so they are as they were before."
+    assert server.received == [f"{note}\n\nTry again"]
+
+    # Work from after the change is never lost without a question.
+    card.rows[0][1].click()
+    assert file.read_bytes() == now
+    file.write_text("mine")
+    asked, answers = [], [False, True]
+    monkeypatch.setattr(w.editor, "confirm", lambda text, yes: asked.append(text) or answers.pop(0))
+    card.rows[0][1].click()
+    assert file.read_text() == "mine" and "a.vhd changed again" in asked[0]
+    card.rows[0][1].click()
+    assert file.read_bytes() == was
+    # Put back and undone again since the last message, so there is nothing new to say.
+    server.received.clear()
+    w.send("Go on")
+    until(lambda: "Fine." in log_text(w) and not w._busy)
+    assert server.received == ["Go on"]
+
+
+def test_send_lines_and_files_along(make, server, project):
+    (project / "pins").mkdir()
+    (project / "pins/top.xdc").write_text("# pins\n")
+    (project / ".env").write_text("TOKEN=1\n")
+    w = make()
+    teach(w, server)
+    server.replies += ["Got both.", "Got it."]
+    w.editor.open(project / "a.vhd")
+    editor, ask = w.editor.current(), w.assistant.ask
+    cursor = editor.textCursor()
+    cursor.setPosition(8)  # inside line 2
+    cursor.movePosition(cursor.MoveOperation.NextCharacter, cursor.MoveMode.KeepAnchor, 3)
+    editor.setTextCursor(cursor)
+    w.editor._ask_about()
+    assert [p.title for p in w.assistant.parts] == ["a.vhd, line 2"]
+    w.editor._ask_about()  # the same lines are not added twice
+    assert len(w.assistant.parts) == 1
+
+    ask.insertPlainText("Explain with @to")
+    popup = ask.completer.popup()
+    until(popup.isVisible)
+    QTest.keyClick(popup, Qt.Key.Key_Return)
+    assert ask.toPlainText() == "Explain with @pins/top.xdc " and not server.received
+    w.assistant.send_button.click()
+    until(lambda: "Got both." in log_text(w) and not w._busy)
+    assert server.received[0].endswith(
+        "Explain with @pins/top.xdc\n\nAttached by the user:\n\na.vhd, lines 2-2 of 3:\n  q <= d;"
+        "\n\npins/top.xdc, lines 1-1 of 1:\n# pins"
+    )
+    assert not w.assistant.parts and not ask.toPlainText()
+    assert "Attached a.vhd, lines 2-2 of 3" in log_text(w)
+
+    # A file that may hold secrets is asked about. Refusing gives the request back.
+    server.received.clear()
+    w.editor.open(project / ".env")
+    w.editor._ask_about()
+    ask.setPlainText("Use this")
+    w.assistant.send_button.click()
+    until(lambda: w.assistant.approval)
+    assert "secrets" in w.assistant.approval.title
+    w.assistant.decline.emit(w.assistant.approval, "")
+    until(lambda: not w._busy and ask.toPlainText() == "Use this")
+    assert [p.path.name for p in w.assistant.parts] == [".env"] and not server.received
+
+
+@pytest.mark.parametrize(
+    "new", ["a\nX\nY\nc\nd\n", "a\nd\n", "", "a\nb\nc\nd\ne", "0\na\nb\nc\nd\n"]
+)
+def test_changes_from_disk_can_be_undone(app, tmp_path, new):
+    path = tmp_path / "a.txt"
+    path.write_text("a\nb\nc\nd\n")
+    editor = FileEditor(path)
+    assert not editor.document().isUndoAvailable()
+    editor.moveCursor(QTextCursor.MoveOperation.End)
+    editor.insertPlainText("mine\n")
+    editor.save()
+    path.write_text(new)
+    editor.load()
+    assert editor.toPlainText() == new and not editor.dirty
+    editor.undo()
+    assert editor.toPlainText() == "a\nb\nc\nd\nmine\n" and editor.dirty
+    editor.undo()
+    assert editor.toPlainText() == "a\nb\nc\nd\n"

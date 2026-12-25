@@ -42,6 +42,32 @@ wild-harness
 Choose a project folder and a website at the top, then describe what you want in the Assistant
 panel. Enter sends; Shift+Enter starts a new line.
 
+## Sending files and code along
+
+The AI can read project files itself, but each file it asks for takes another message. To save
+that, send them with your request:
+
+- **Type `@`** and choose a file, as in `Add a reset to @rtl/counter.vhd`. A file whose name you
+  simply write, such as `counter.vhd`, goes along too if it fits in the message and only one file
+  has that name.
+- **Select code** and press Ctrl+L, or right-click and choose "Ask the assistant about these
+  lines". Without a selection the whole file is meant.
+- **Right-click a file** in the list and choose "Send along with the request".
+
+What will be sent is shown above the box, with an × to leave it out. If a file is too long for one
+message, the first part is sent and the AI is told to read the rest. Files that may hold secrets
+are never sent without asking you.
+
+## Undoing what the AI changed
+
+When the AI is done, a **Files changed** card lists the files, each with an **Undo** button. You can
+also press **Redo** afterwards. If a file has changed again since, you are asked first. The AI is told
+about it with your next request. In the editor, Ctrl+Z also goes back past the AI's changes.
+
+Undo covers files the AI edits or creates. It does not cover what commands or MCP servers change.
+The cards are gone once the program is closed, so use Git or another version control for anything
+important.
+
 ## Approvals
 
 The AI may read, list and search project files freely. Every edit, command and MCP call waits
@@ -168,13 +194,15 @@ Enter them under **Settings > MCP servers**, in the format other MCP clients use
 ## Editor keys
 
 Ctrl+S save, Ctrl+Shift+S save all, Ctrl+F find, F3 and Shift+F3 next and previous, Ctrl+/
-comment, Tab and Shift+Tab indent the selection, Ctrl+W close. Right-click the file list for a
-new file or folder. Line endings and encoding are kept as they were.
+comment, Ctrl+L ask about the selected lines, Tab and Shift+Tab indent the selection, Ctrl+W
+close. Right-click the file list for a new file or folder. Line endings and encoding are kept as they were.
 
 ## Limits
 
 - Small chat models sometimes get the tool format wrong. The harness reports the mistake so
   the AI can retry. Choose the strongest model the site offers.
+- Long output from a command is shortened in the message. The AI can look up or search the rest
+  without running the command again, for the last 10 long outputs.
 - Replies may pause while the window is minimised, because browsers stop drawing then.
 - Sites that draw only the visible part of long code blocks will not work well.
 
@@ -184,6 +212,9 @@ new file or folder. Line endings and encoding are kept as they were.
 pip install -e ".[dev]"
 ruff check . && pytest
 ```
+
+Do not add `.exe` files to this repository. A feature that needs a program, such as a simulator or
+compiler, must use one the user already has, from the `PATH` or from a path they set.
 
 The window tests use a fake chat site included in `tests/` and need no display. Set
 `WILD_HARNESS_BROWSER` to the path of Edge, Chrome or Chromium to include the separate window.

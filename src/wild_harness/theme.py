@@ -89,6 +89,10 @@ QPlainTextEdit { background: %(editor)s; border: 0; selection-background-color: 
 #detail { background: %(editor)s; }
 #block { background: transparent; border: 0; selection-background-color: %(select)s; }
 #you { background: %(raised)s; border-radius: 6px; }
+#changes, #part { background: %(raised)s; border: 1px solid %(line)s; border-radius: 6px; }
+#names { background: %(raised)s; border: 1px solid %(line)s; padding: 3px;
+  selection-background-color: %(select)s; }
+#names::item { padding: 3px 5px; }
 #card { background: %(raised)s; border: 1px solid %(accent)s; border-radius: 6px; }
 QScrollArea, #log { background: transparent; border: 0; }
 QSplitter::handle { background: %(line)s; }

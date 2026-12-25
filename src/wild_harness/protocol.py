@@ -24,6 +24,7 @@ _START = re.compile(r"@@tool\s+([\w.:/-]+)\s*")
 _SECTION = re.compile(r"@@([a-z_]+)\s*")
 # Some models indent a call, or put its lines in bold.
 _LOOSE = re.compile(r"([ \t]*)[*`]*@@tool\s+([\w.:/-]+)[*`]*\s*")
+_ESCAPE = re.compile(r'(?<!\\)\\(?![\\"/bfnrtu])')
 _QUOTES = str.maketrans("\u201c\u201d\u2018\u2019", "\"\"''")
 
 
@@ -52,7 +53,8 @@ def parse(text: str) -> list[Call]:
                 try:
                     args = json.loads(raw)
                 except json.JSONDecodeError:
-                    args = json.loads(raw.translate(_QUOTES))
+                    # Curly quotes, or single backslashes as in "clk\\s" and "C:\\work".
+                    args = json.loads(_ESCAPE.sub(r"\\\\", raw.translate(_QUOTES)))
                 if not isinstance(args, dict):
                     problem = "The arguments must be one JSON object."
             except json.JSONDecodeError as e:

@@ -23,13 +23,14 @@ from PySide6.QtWidgets import (
 )  # fmt: skip
 from shiboken6 import delete
 
-from .assistant import AssistantPanel
+from .assistant import AssistantPanel, ChangesCard
 from .backend import Approval, Backend
 from .chat import LABELS
 from .dialogs import AddSite, Settings
 from .editor import EditorPane
 from .sites import PLACES, Site, SiteError, home, load_site, site_names
 from .theme import Combo, Dot, app_icon, button, close_button, label, panel, row
+from .tools import Change
 from .ui import clean
 from .webview import Profiles, WebTab
 
@@ -317,6 +318,7 @@ class MainWindow(QMainWindow):
         self.projects.activated.connect(lambda i: self.switch_project(self.projects.itemData(i)))
         self.sites.activated.connect(lambda i: self.open_site(self.sites.itemText(i)))
         self.editor.changed.connect(self._show_place)
+        self.editor.attach.connect(self.assistant.add_part)
 
         browser, backend, panel_ = self.browser, self.backend, self.assistant
         browser.bar.currentChanged.connect(self._tab_changed)
@@ -331,6 +333,8 @@ class MainWindow(QMainWindow):
 
         panel_.send.connect(self.send)
         panel_.stop.connect(backend.stop)
+        panel_.switch.connect(self._undo)
+        panel_.ask.naming.connect(backend.list_files)
         panel_.new_chat.connect(self.new_chat)
         panel_.read_again.connect(self._read_again)
         panel_.allow.connect(self._allow)
@@ -342,6 +346,9 @@ class MainWindow(QMainWindow):
         backend.said.connect(panel_.add_said)
         backend.did.connect(self._did)
         backend.failed.connect(panel_.add_problem)
+        backend.changed.connect(panel_.add_changes)
+        backend.listed.connect(panel_.ask.set_names)
+        backend.unsent.connect(self._unsent)
         backend.hinted.connect(self._say)
         backend.asked.connect(self._asked)
         backend.answered.connect(self._answered)
@@ -583,7 +590,14 @@ class MainWindow(QMainWindow):
         self.assistant.ask.clear()
         self.assistant.add_you(text)
         self._working(True)  # at once, so the tab cannot be changed before the turn starts
-        self.backend.send(text)
+        self.backend.send(text, self.assistant.take_parts())
+
+    def _unsent(self, text: str, parts: list) -> None:
+        """Give a request back that did not reach the website."""
+        if not self.assistant.ask.toPlainText():
+            self.assistant.ask.setPlainText(text)
+        for part in parts:
+            self.assistant.add_part(part)
 
     def _read_again(self) -> None:
         if not self._busy:
@@ -649,6 +663,32 @@ class MainWindow(QMainWindow):
     def _decline(self, approval: Approval, reason: str) -> None:
         text = f"The user declined this and said: {reason}" if reason else "The user declined this."
         self.backend.answer(approval.id, text)
+
+    def _newer(self, change: Change) -> bool:
+        """Whether a file has work in it from after this change."""
+        editor = self.editor.editor_for(change.path)
+        return not change.expected() or bool(editor and editor.dirty)
+
+    def _undo(self, card: ChangesCard, changes: list[Change]) -> None:
+        """Undo what the AI did to some files, or do it again."""
+        redo, done = changes[0].undone, []
+        verb = "Redo" if redo else "Undo"
+        try:
+            newer = ", ".join(c.name for c in changes if self._newer(c))
+            if newer and not self.editor.confirm(
+                f"{newer} changed again after this. {verb} anyway and lose what is newer?",
+                f"{verb} anyway",
+            ):
+                return
+            # Backwards, so that a folder made for new files is empty when the first one goes.
+            for change in changes if redo else reversed(changes):
+                change.switch()
+                done.append(change)
+                self.editor.show_disk(change.path)
+        except OSError as e:
+            self.editor.warn(str(e))
+        card.refresh()
+        self.backend.switched([c for c in changes if c in done])
 
     def _press_send(self, wanted: bool) -> None:
         self.assistant.show_press_send(wanted)

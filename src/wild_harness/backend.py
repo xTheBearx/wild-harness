@@ -16,6 +16,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
 from .agent import Agent
+from .attach import Part
 from .chat import Chat
 from .driver import (
     BrowserError,
@@ -28,7 +29,7 @@ from .driver import (
 from .mcp_client import McpTools
 from .paste import PasteChat, PasteDriver
 from .sites import Site, home
-from .tools import ToolError
+from .tools import Change, ToolError
 
 
 @dataclass
@@ -55,6 +56,9 @@ class Backend(QObject):
     copied_wanted = Signal(bool)  # the user must copy the reply, or no longer has to
     site_changed = Signal(object)  # a Site with newly found parts
     servers = Signal(str)
+    listed = Signal(object)  # the project's files, for the @ suggestions
+    changed = Signal(object)  # the turn is over and changed these files, a list of Change
+    unsent = Signal(str, object)  # a request that did not reach the website, and its parts
 
     def __init__(self) -> None:
         super().__init__()
@@ -115,8 +119,39 @@ class Backend(QObject):
         """A tab was closed."""
         self.loop.call_soon_threadsafe(self._chats.pop, driver, None)
 
-    def send(self, text: str) -> None:
-        self._submit(self._start(lambda: self.agent.turn(text)))
+    def send(self, text: str, parts: list[Part] | None = None) -> None:
+        sent = []
+
+        async def work() -> None:
+            try:
+                await self.agent.turn(text, parts)
+            finally:
+                sent.append(self.agent.sent)
+
+        async def whole() -> None:
+            try:
+                await self._start(work)
+            finally:
+                if not any(sent):
+                    self.unsent.emit(text, parts or [])
+
+        self._submit(whole())
+
+    def list_files(self) -> None:
+        async def work() -> None:
+            if agent := self.agent:
+                self.listed.emit(await asyncio.to_thread(agent.files.names))
+
+        self._submit(work())
+
+    def switched(self, changes: list[Change]) -> None:
+        """Changes were undone or made again, which the AI is told with the next request."""
+
+        def work() -> None:
+            if self.chat:
+                self.chat.switched += [c for c in changes if c not in self.chat.switched]
+
+        self.loop.call_soon_threadsafe(work)
 
     def read_again(self) -> None:
         async def resume() -> None:
@@ -324,6 +359,8 @@ class Backend(QObject):
             self.failed.emit(str(e), True)
         finally:
             self._turn = None
+            if self.agent and (changes := self.agent.files.take_changes()):
+                self.changed.emit(changes)
             self.working.emit(False)
 
     async def _start_pick(self, part: str) -> None:

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import platform
+import re
 from pathlib import Path
 
+from .attach import Part, mentioned
 from .mcp_client import McpTools
 from .protocol import CLOSING, INSTRUCTIONS, Call, is_sample, parse_reply, prose
-from .tools import ProjectTools, Tool, ToolError, check_args
+from .tools import ProjectTools, Tool, ToolError, check_args, is_secret, numbered, pick_lines
 
 MAX_STEPS = 25
+KEPT = 10  # long results the AI can still look into
+NOTE = 330  # room for what is said about a cut result
 
 
 def describe(call: Call) -> str:
@@ -22,17 +28,41 @@ def describe(call: Call) -> str:
         "edit_file": f"Change {a.get('path')}",
         "write_file": f"Write {a.get('path')}",
         "run_command": f"Run {a.get('command')}",
+        "read_output": f'Search earlier output for "{a["text"]}"'
+        if a.get("text")
+        else "Read more of the output",
     }.get(call.name, f"Use {call.name[:80]}")
 
 
-def shorten(text: str, limit: int, tail: int) -> str:
-    """Cut a long result, keeping this much of its end: a command's errors come last."""
+def shares(sizes: list[int], room: int) -> list[int]:
+    """Divide the room so that long items get what short ones leave over."""
+    out, left = [0] * len(sizes), max(room, 0)
+    for rank, i in enumerate(sorted(range(len(sizes)), key=sizes.__getitem__)):
+        out[i] = min(sizes[i], left // (len(sizes) - rank))
+        left -= out[i]
+    return out
+
+
+def shorten(text: str, limit: int, kept: int = 0) -> str:
+    """Cut a long result. One kept under a number also shows its end, where errors come."""
     over = len(text) - limit
     if over <= 0:
         return text
-    if tail:
-        return f"{text[: limit - tail]}\n[cut: {over} characters]\n{text[-tail:]}"
-    return f"{text[:limit]}\n[cut: {over} more characters. Ask for a smaller part.]"
+    if not kept:
+        return f"{text[:limit]}\n[cut: {over} more characters. Ask for a smaller part.]"
+    tail = limit * 2 // 3
+    head, cut = text[: limit - tail], text[limit - tail : len(text) - tail]
+    first = head.count("\n") + 1
+    bad = [str(n) for n, line in enumerate(cut.split("\n"), first)
+           if re.search(r"\b(error|fatal|failed)\b", line, re.IGNORECASE)]  # fmt: skip
+    note = f"cut: lines {first}-{first + cut.count(chr(10))}"
+    if bad:
+        note += f", with errors in line {', '.join(bad[:5])}{'...' if len(bad) > 5 else ''}"
+    return (
+        f"{head}\n[{note}. To see them, use the tool read_output with "
+        f'{{"id": {kept}, "start": {bad[0] if bad else first}, "count": 60}}, or search them with '
+        f'{{"id": {kept}, "text": "error"}}]\n{text[len(text) - tail :]}'
+    )
 
 
 class Agent:
@@ -41,7 +71,18 @@ class Agent:
         self.mcp = mcp
         self.ui = ui
         self.project = project
-        self.tools = {t.name: t for t in ProjectTools(project, ui).all()}
+        self.files = ProjectTools(project, ui)
+        self.tools = {t.name: t for t in self.files.all()}
+        self.tools["read_output"] = Tool(
+            "read_output", "See or search a result that was cut.",
+            {"id": "its number", "start?": "first line", "count?": "number of lines",
+             "text?": "text to find", "context?": "lines around each"},
+            self._read_output, listed=False,
+        )  # fmt: skip
+        self.sent = False  # whether the request being worked on has reached the website
+        self._outputs: dict[int, str] = {}
+        self._numbers = itertools.count(1)
+        self._showing: dict[str, str] = {}
         if mcp.tools:
             extra = Tool(
                 "describe_tool", "Show the arguments of an MCP tool. Use it before calling one.",
@@ -60,12 +101,27 @@ class Agent:
             lines.append(f"- {name}: {summary}")
         return lines
 
+    async def _read_output(
+        self, id: int, start: int = 1, count: int = 0, text: str = "", context: int = 2
+    ) -> str:
+        if id not in self._outputs:
+            raise ToolError(f"Output {id} is no longer kept. Run the command again.")
+        lines = self._outputs[id].split("\n")
+        if text:
+            found, hits = pick_lines(lines, lambda s: text.casefold() in s.casefold(), context)
+            return f"{hits} matches in {len(lines)} lines:\n{found}" if hits else "No matches."
+        first = max(start, 1)
+        part = lines[first - 1 : first - 1 + count] if count > 0 else lines[first - 1 :]
+        return numbered(f"output {id}", first, part, len(lines))
+
     async def _list_mcp(self) -> str:
         return "\n".join(self._mcp_lines())
 
     def _tool_list(self, limit: int) -> str:
         lines = []
         for t in self.tools.values():
+            if not t.listed:
+                continue
             params = "; ".join(
                 f"{p.rstrip('?')} ({'optional, ' if p.endswith('?') else ''}{d})"
                 for p, d in t.params.items()
@@ -82,21 +138,87 @@ class Agent:
             lines.append(f"- {hidden} more MCP tools; call list_mcp_tools to see them.")
         return "\n".join(lines)
 
-    async def turn(self, request: str) -> None:
+    async def _attached(self, request: str, parts: list[Part], room: int) -> str:
+        """The files and lines that go with a request, as far as there is room for them."""
+        self._showing = {}
+        asked, named = mentioned(request, await asyncio.to_thread(self.files.names))
+        chosen = [(p, True) for p in parts] + [(Part(self.project / n), True) for n in asked]
+        chosen += [(Part(self.project / n), False) for n in named]
+        items, whole = [], set()
+        for part, wanted in chosen:
+            path = part.path.resolve()
+            if path in whole:
+                continue
+            inside = path.is_relative_to(self.files.root)
+            if not wanted and not (inside and not is_secret(path.relative_to(self.files.root))):
+                continue  # only a name in the text, so nobody asked to send it
+            try:
+                name, lines = await self.files.content(str(path))
+            except (ToolError, OSError) as e:
+                if wanted:
+                    raise ToolError(f"Nothing was sent. {e}") from e
+                continue
+            if not part.start:
+                whole.add(path)
+            first, some = part.find_in(lines)
+            text = "\n".join(some)
+            if not wanted and self.chat.shown.get(name) == text:
+                continue  # the AI has seen it like this
+            items.append((name, first, some, len(lines), wanted, text))
+        room -= 100 * len(items)
+        out = []
+        for item, share in zip(items, shares([len(i[5]) for i in items], room), strict=True):
+            name, first, some, total, wanted, text = item
+            if len(text) > share:
+                if not wanted:
+                    continue  # the AI can read the part it needs
+                kept = text[: share + 1].rpartition("\n")[0]
+                some = kept.split("\n") if kept else []
+            if some or not total:
+                out.append(numbered(name, first, some, total))
+                last = first + len(some) - 1
+                part = "" if len(some) == total else f", lines {first}-{last} of {total}"
+                self.ui.activity(f"Attached {name}{part}", f"{len(some)} lines")
+            if len(text) > share:
+                out.append(f"The rest of {name} did not fit. Read what you need of it.")
+            elif len(some) == total:
+                self._showing[name] = text
+        return "\n\n".join(out)
+
+    def _notes(self) -> list[str]:
+        """What the user did to the AI's changes since the last request."""
+        news = [c for c in self.chat.switched if c.undone != c.told]
+        undone = ", ".join(c.name for c in news if c.undone)
+        back = ", ".join(c.name for c in news if not c.undone)
+        out = []
+        if undone:
+            out.append(f"Note: I undid your changes to {undone}, so they are as they were before.")
+        if back:
+            out.append(f"Note: I put your changes to {back} back.")
+        return out
+
+    async def turn(self, request: str, parts: list[Part] | None = None) -> None:
+        self.sent = False
         limit = self.chat.site.max_chars
-        message = request
+        message = "\n\n".join([*self._notes(), request])
         if not self.chat.introduced:
             message = INSTRUCTIONS.format(
                 system=platform.system(),
-                tools=self._tool_list(limit // 3), request=request,
+                tools=self._tool_list(limit // 3), request=message,
             )  # fmt: skip
         if len(message) > limit:
             raise ToolError(
                 f"That message is too long for this site ({len(message)} of {limit} characters). "
                 "Put the text in a file and ask the AI to read it."
             )
+        if attached := await self._attached(request, parts or [], limit - len(message) - 40):
+            message += f"\n\nAttached by the user:\n\n{attached}"
         await self.chat.send(message)
-        self.chat.introduced = True
+        self.sent = self.chat.introduced = True
+        self.chat.shown |= self._showing
+        for change in self.chat.switched:
+            change.told = change.undone
+        self.chat.switched.clear()
         await self.resume()
 
     async def resume(self) -> None:
@@ -117,14 +239,19 @@ class Agent:
             await self.chat.send(await self._run_all(calls))
 
     async def _run_all(self, calls: list[Call]) -> str:
-        budget = self.chat.site.max_chars - 300
         calls, dropped = calls[:10], calls[10:]
-        share = budget // len(calls) - 100
+        results = [await self._run(call) for call in calls]
+        room = self.chat.site.max_chars - 300 - (100 + NOTE) * len(calls)
         parts = []
-        for number, call in enumerate(calls, 1):
-            result = await self._run(call)
-            result = shorten(result, share, share * 2 // 3 if call.name == "run_command" else 0)
-            parts.append(f"Result {number}, {call.name[:60]}:\n{result}")
+        for number, (call, result, share) in enumerate(
+            zip(calls, results, shares([len(r) for r in results], room), strict=True), 1
+        ):
+            kept = 0
+            if len(result) > share and (call.name == "run_command" or call.name in self.mcp.tools):
+                kept = next(self._numbers)
+                self._outputs[kept] = result
+                self._outputs.pop(kept - KEPT, None)
+            parts.append(f"Result {number}, {call.name[:60]}:\n{shorten(result, share, kept)}")
         if dropped:
             parts.append(f"{len(dropped)} further calls were not run: at most 10 per reply.")
         parts.append(CLOSING)
