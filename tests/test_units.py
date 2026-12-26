@@ -77,15 +77,6 @@ def test_sites_round_trip_and_override():
         Site(name="w", url="http://ai.example/", input="a", reply="b")
 
 
-@pytest.fixture
-def project(tmp_path):
-    root = tmp_path / "proj"
-    root.mkdir()
-    (root / "a.py").write_bytes(b"x = 1\r\ny = 2\r\n")
-    (root / ".env").write_text("TOKEN=abc\n")
-    return root
-
-
 async def test_edit_shows_diff_and_keeps_crlf(project):
     ui = FakeUI([None])
     await ProjectTools(project, ui).edit_file("a.py", "x = 1", "x = 3")

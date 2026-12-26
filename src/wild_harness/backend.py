@@ -26,6 +26,7 @@ from .driver import (
     TabClosed,
     WindowDriver,
 )
+from .hdl import HdlSettings, has_server, program_version
 from .mcp_client import McpTools
 from .paste import PasteChat, PasteDriver
 from .record import first_sentence, note
@@ -273,20 +274,40 @@ class Backend(QObject):
     async def _set_project(self, project: Path) -> None:
         async with self._lock:
             await self._stop_servers()
+            hdl, version, server = await asyncio.to_thread(self._find_hcomp)
             ready = self.loop.create_future()
             self._mcp_stop = asyncio.Event()
-            self._mcp_task = asyncio.create_task(self._serve(project, self._mcp_stop, ready))
+            self._mcp_task = asyncio.create_task(
+                self._serve(project, self._mcp_stop, ready, server)
+            )
             self.servers.emit("MCP: connecting")
             self.mcp = await ready
             count = self.mcp.connected
-            self.servers.emit(f"MCP: {count} server{'' if count == 1 else 's'}")
-            note("start", f"project opened, {count} MCP servers with {len(self.mcp.tools)} tools")
+            linked = ", hcomp linked" if hdl else ""
+            self.servers.emit(f"MCP: {count} server{'' if count == 1 else 's'}{linked}")
+            note("start", f"project opened, {count} MCP servers with {len(self.mcp.tools)} tools, "
+                 f"{version or 'no hcomp'}")  # fmt: skip
             self._always.clear()
-            self.agent = Agent(self.chat, self.mcp, project, self)
+            self.agent = Agent(self.chat, self.mcp, project, self, hdl)
 
-    async def _serve(self, project: Path, stop: asyncio.Event, ready: asyncio.Future) -> None:
+    def _find_hcomp(self) -> tuple[HdlSettings | None, str, str]:
+        """The settings if there is a program to use, its version, and its path if it is also an
+        MCP server."""
+        settings = HdlSettings.load()
+        if not settings.hcomp:
+            return None, "", ""
+        try:
+            version = program_version(settings.hcomp)
+        except ValueError as e:
+            self.error(f"VHDL and Verilog are not checked: {e} See HDL tools in Settings.")
+            return None, "", ""
+        return settings, version, settings.hcomp if has_server(settings.hcomp) else ""
+
+    async def _serve(
+        self, project: Path, stop: asyncio.Event, ready: asyncio.Future, hcomp: str
+    ) -> None:
         # MCP connections must be opened and closed by the same task.
-        async with McpTools(home() / "mcp.json", project, self) as mcp:
+        async with McpTools(home() / "mcp.json", project, self, hcomp) as mcp:
             ready.set_result(mcp)
             await stop.wait()
 

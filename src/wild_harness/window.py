@@ -636,7 +636,7 @@ class MainWindow(QMainWindow):
                 self.reopen(site.name)
             else:
                 self.backend.update_site(dialog.site)
-            if dialog.mcp_changed:
+            if dialog.tools_changed:
                 self.backend.reload_servers()
 
     def _move_site(self) -> None:

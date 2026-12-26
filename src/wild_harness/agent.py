@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .attach import Part, mentioned
 from .chat import Reply
+from .hdl import Hdl, HdlSettings, Look
 from .mcp_client import McpTools
 from .protocol import (
     ATTACHED,
@@ -46,6 +47,8 @@ def describe(call: Call) -> str:
         "read_output": f'Search earlier output for "{a["text"]}"'
         if a.get("text")
         else "Read more of the output",
+        "check_hdl": f"Check {a.get('files', 'all VHDL and Verilog files')}",
+        "run_test": f"Simulate {a.get('top')}",
     }.get(call.name, f"Use {call.name[:80]}")
 
 
@@ -81,7 +84,9 @@ def shorten(text: str, limit: int, kept: int = 0) -> str:
 
 
 class Agent:
-    def __init__(self, chat, mcp: McpTools, project: Path, ui) -> None:
+    def __init__(
+        self, chat, mcp: McpTools, project: Path, ui, hdl: HdlSettings | None = None
+    ) -> None:
         self.chat = chat  # anything with send(text) and wait_reply()
         self.mcp = mcp
         self.ui = ui
@@ -98,6 +103,9 @@ class Agent:
         self._outputs: dict[int, str] = {}
         self._numbers = itertools.count(1)
         self._showing: dict[str, str] = {}
+        self.hdl = Hdl(hdl, self.files, ui, self._keep) if hdl else None
+        if self.hdl:
+            self.tools |= {t.name: t for t in self.hdl.tools()}
         if mcp.tools:
             extra = Tool(
                 "describe_tool", "Show the arguments of an MCP tool. Use it before calling one.",
@@ -105,6 +113,13 @@ class Agent:
             )  # fmt: skip
             more = Tool("list_mcp_tools", "List all MCP tools.", {}, self._list_mcp)
             self.tools |= {extra.name: extra, more.name: more}
+
+    def _keep(self, text: str) -> int:
+        """Put a long result away for read_output. Returns its number."""
+        number = next(self._numbers)
+        self._outputs[number] = text
+        self._outputs.pop(number - KEPT, None)
+        return number
 
     async def _describe(self, name: str) -> str:
         return self.mcp.describe(name)
@@ -305,22 +320,65 @@ class Agent:
 
     async def _run_all(self, calls: list[Call]) -> str:
         calls, dropped = calls[:10], calls[10:]
+        before = await self._look_before(calls)
+        self.files.saved.clear()
         results = [await self._run(call) for call in calls]
-        room = self.chat.site.max_chars - 300 - (100 + NOTE) * len(calls)
+        checked = await self._check_saved(before)
+        *room, for_check = shares(
+            [len(r) for r in (*results, checked)],
+            self.chat.site.max_chars - 300 - (100 + NOTE) * (len(calls) + bool(checked)),
+        )
         parts = []
-        for number, (call, result, share) in enumerate(
-            zip(calls, results, shares([len(r) for r in results], room), strict=True), 1
-        ):
+        for number, (call, result, share) in enumerate(zip(calls, results, room, strict=True), 1):
             kept = 0
             if len(result) > share and (call.name == "run_command" or call.name in self.mcp.tools):
-                kept = next(self._numbers)
-                self._outputs[kept] = result
-                self._outputs.pop(kept - KEPT, None)
+                kept = self._keep(result)
             parts.append(f"Result {number}, {call.name[:60]}:\n{shorten(result, share, kept)}")
+        if checked:
+            parts.append(f"Compile check of what you changed:\n{shorten(checked, for_check)}")
         if dropped:
             parts.append(f"{len(dropped)} further calls were not run: at most 10 per reply.")
         parts.append(CLOSING)
         return "\n\n".join(parts)
+
+    async def _look_before(self, calls: list[Call]) -> Look | None:
+        """What is wrong with the HDL files that these calls are about to change, to tell new
+        errors in other files from old ones."""
+        if not (self.hdl and self.hdl.settings.check_edits):
+            return None
+        names = []
+        for call in calls:
+            path = call.args.get("path")
+            if call.name in ("edit_file", "write_file") and isinstance(path, str):
+                try:
+                    names.append(self.files._resolve(path)[1].as_posix())
+                except (ToolError, OSError):
+                    pass  # the call will say so
+        names = [n for n in dict.fromkeys(names) if self.hdl.is_hdl(n)]
+        try:
+            return await self.hdl.look(names) if names else None
+        except (ToolError, OSError):
+            return None
+
+    async def _check_saved(self, before: Look | None) -> str:
+        """Compile the HDL files that were just changed. Empty if there are none."""
+        if not (self.hdl and self.hdl.settings.check_edits):
+            return ""
+        names = [n for n in dict.fromkeys(self.files.saved) if self.hdl.is_hdl(n)]
+        if not names:
+            return ""
+        what = f"Check {', '.join(names)}"
+        try:
+            text, errors = self.hdl.report(names, await self.hdl.look(names, before), before)
+        except (ToolError, OSError) as e:
+            note("tool", f"changed files not checked: {first_sentence(str(e))}")
+            self.ui.activity(what, str(e), ok=False)
+            return f"It could not be done. {e}"
+        note("tool", f"changed files checked: {errors} errors", text)
+        self.ui.activity(
+            what if errors else f"{what}: {text.partition('.')[0]}", text, ok=not errors
+        )
+        return text
 
     async def _run(self, call: Call) -> str:
         try:
@@ -342,7 +400,9 @@ class Agent:
             check_args(tool, call.args)
             result = await tool.run(**call.args)
             note("tool", f"{call.name}: {len(result)} characters", f"{call.args}")
-            self.ui.activity(describe(call), result)
+            passed = call.name != "run_test" or result.startswith("PASSED")
+            done = ": passed" if call.name == "run_test" and passed else ""
+            self.ui.activity(describe(call) + done, result, ok=passed)
             return result
         except (ToolError, OSError) as e:
             self._note_failure(call, e)

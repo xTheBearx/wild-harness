@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QLineEdit,
     QPlainTextEdit,
@@ -19,8 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )  # fmt: skip
 
+from .hdl import STANDARDS, HdlSettings, program_version
 from .sites import Site, SiteError, home, site_names
-from .theme import code_font, label
+from .theme import button, code_font, label, row
 
 MCP_EXAMPLE = """{
   "mcpServers": {
@@ -111,7 +116,7 @@ class Settings(_Dialog):
     def __init__(self, parent, site: Site) -> None:
         super().__init__(parent, "Settings", 620)
         self.site = site
-        self.mcp_changed = False
+        self.tools_changed = False
 
         form = QFormLayout()
         self.auto = QCheckBox("Press send for me")
@@ -162,10 +167,56 @@ class Settings(_Dialog):
         tabs = QTabWidget()
         tabs.addTab(page, f"Website: {site.name}")
         tabs.addTab(servers, "MCP servers")
+        tabs.addTab(self._hdl_page(), "HDL tools")
         self.body.addWidget(tabs)
         self.finish("Save")
 
+    def _hdl_page(self) -> QWidget:
+        self.hdl_before = HdlSettings.load()
+        self.hcomp = QLineEdit(self.hdl_before.hcomp)
+        self.hcomp.setPlaceholderText("not linked")
+        self.standard = QComboBox()
+        for key, name in STANDARDS.items():
+            self.standard.addItem(name, key)
+        self.standard.setCurrentIndex(self.standard.findData(self.hdl_before.standard))
+        self.check_edits = QCheckBox("Check VHDL and Verilog after each change by the AI")
+        self.check_edits.setChecked(self.hdl_before.check_edits)
+        form = QFormLayout()
+        form.addRow(
+            _wrapped(
+                "Link hcomp, the program of hdl-compile, so that the AI can compile and simulate "
+                "your files. HDL Validator brings one along, in its folder "
+                "resources/tools/hdl-compile."
+            )
+        )
+        form.addRow("hcomp program", row(self.hcomp, button("Browse...", self._browse)))
+        form.addRow("VHDL standard", self.standard)
+        form.addRow("", self.check_edits)
+        form.addRow(
+            _wrapped(
+                "Checking only reads files of the project. Simulating runs the design, so it asks "
+                "you first. An AI you are already talking to learns of this in a new chat."
+            )
+        )
+        page = QWidget()
+        page.setLayout(form)
+        return page
+
+    def _browse(self) -> None:
+        start = str(Path(self.hcomp.text()).parent) if self.hcomp.text() else str(Path.home())
+        kinds = "hcomp (hcomp*.exe);;Programs (*.exe)" if os.name == "nt" else ""
+        name, _ = QFileDialog.getOpenFileName(self, "Link hcomp", start, kinds)
+        if name:
+            self.hcomp.setText(str(Path(name)))
+
     def apply(self) -> None:
+        hdl = HdlSettings(
+            self.hcomp.text().strip().strip('"'),
+            self.standard.currentData(),
+            self.check_edits.isChecked(),
+        )
+        if hdl.hcomp and hdl.hcomp != self.hdl_before.hcomp:
+            program_version(hdl.hcomp)
         text = self.mcp.toPlainText()
         if text != self.mcp_before:
             try:
@@ -184,7 +235,10 @@ class Settings(_Dialog):
         hosts = old["hosts"] if values["url"] == old["url"] else []
         self.site = Site(**(old | values | {"hosts": hosts}))
         self.site.save()
+        if hdl != self.hdl_before:
+            hdl.save()
+            self.tools_changed = True
         if text != self.mcp_before:
             self.mcp_file.parent.mkdir(parents=True, exist_ok=True)
             self.mcp_file.write_text(text, encoding="utf-8")
-            self.mcp_changed = True
+            self.tools_changed = True

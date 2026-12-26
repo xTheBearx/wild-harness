@@ -32,8 +32,9 @@ def _expand(value: str) -> str:
 
 
 class McpTools:
-    def __init__(self, config: Path, project: Path, ui) -> None:
+    def __init__(self, config: Path, project: Path, ui, hcomp: str = "") -> None:
         self.config = config
+        self.hcomp = hcomp  # the program of hdl-compile, if it has a server
         self.project = project
         self.ui = ui
         self.tools: dict[str, tuple[Client, object]] = {}
@@ -41,13 +42,14 @@ class McpTools:
         self._stack = AsyncExitStack()
 
     async def __aenter__(self) -> McpTools:
-        if not self.config.exists():
-            return self
-        try:
-            servers = json.loads(self.config.read_text(encoding="utf-8")).get("mcpServers", {})
-        except (json.JSONDecodeError, AttributeError) as e:
-            self.ui.error(f"{self.config} is not a valid MCP config: {e}")
-            return self
+        servers = {}
+        if self.config.exists():
+            try:
+                servers = json.loads(self.config.read_text(encoding="utf-8")).get("mcpServers", {})
+            except (json.JSONDecodeError, AttributeError) as e:
+                self.ui.error(f"{self.config} is not a valid MCP config: {e}")
+        if self.hcomp and "hcomp" not in servers:
+            servers = servers | {"hcomp": {"command": self.hcomp, "args": ["mcp"]}}
         for name, spec in servers.items():
             try:
                 await self._connect(name, spec)
@@ -55,6 +57,8 @@ class McpTools:
                 while isinstance(e, ExceptionGroup):
                     e = e.exceptions[0]
                 self.ui.error(f"MCP server {name} is unavailable: {type(e).__name__}: {e}")
+        if self.hcomp:  # check_hdl does the same, stays in the project, and need not ask
+            self.tools.pop("mcp:hcomp:analyze", None)
         return self
 
     async def __aexit__(self, *exc) -> None:

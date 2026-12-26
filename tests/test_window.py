@@ -18,6 +18,7 @@ from wild_harness.assistant import ChangesCard
 from wild_harness.chat import LABELS
 from wild_harness.dialogs import AddSite, Settings
 from wild_harness.editor import EditorPane, FileEditor
+from wild_harness.hdl import HdlSettings
 from wild_harness.protocol import ATTACHED
 from wild_harness.sites import Site, load_site
 from wild_harness.theme import app_icon, apply
@@ -1111,6 +1112,38 @@ def test_add_site_and_settings(app, harness_home):
     settings._try()
     assert load_site("work-portal").submit == "auto" and settings.mcp_file.exists()
     assert set(LABELS) <= set(settings.fields)
+
+
+def test_linking_hcomp_and_checking_an_edit(make, server, project, hcomp):
+    w = make()
+    until(lambda: "MCP: 0 servers" in w.assistant.servers.text())
+    assert "hcomp" not in w.assistant.servers.text()
+    settings = Settings(None, w.site)
+    settings.hcomp.setText(str(project / "a.vhd"))
+    settings._try()
+    assert "a.vhd" in settings.problem.text() and not HdlSettings.load().hcomp
+    settings.hcomp.setText(str(hcomp))
+    settings.standard.setCurrentIndex(0)
+    settings._try()
+    assert settings.tools_changed and HdlSettings.load() == HdlSettings(str(hcomp), "93")
+    w.backend.reload_servers()
+    until(lambda: "MCP: 0 servers, hcomp linked" in w.assistant.servers.text())
+
+    teach(w, server)
+    server.replies += [EDIT.replace('q <= "<b>" & d;', "BAD <= d;"), "All done."]
+    w.assistant.ask.setPlainText("Wrap q")
+    w.assistant.send_button.click()
+    until(lambda: w.assistant.approval)
+    w.assistant.allow_button.click()
+    until(lambda: "All done." in log_text(w))
+    assert "- run_test: Simulate" in server.received[0]
+    assert "a.vhd saved." in server.received[1]
+    assert "1 error in a.vhd.\na.vhd:2:3: BAD is not declared" in server.received[1]
+    assert "Check a.vhd: 1 error in a.vhd." in log_text(w)
+
+    hcomp.unlink()
+    w.backend.reload_servers()
+    until(lambda: "VHDL and Verilog are not checked: There is no program at" in log_text(w))
 
 
 TWO_FILES = (

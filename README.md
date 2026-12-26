@@ -3,7 +3,7 @@
 A code editor for FPGA projects with an AI assistant that works through chat *websites*. Many
 sites give you an AI chat but no way to let it work on your files. wild-harness shows the site
 in its own window, passes messages back and forth, and gives the AI tools: read, search and
-edit project files, run commands, and call MCP servers.
+edit project files, run commands, compile and simulate VHDL and Verilog, and call MCP servers.
 
 - **Code** tabs, one for each open file: project files, highlighting for VHDL, Verilog,
   SystemVerilog, Tcl, ModelSim `.do`, constraints (XDC, SDC, QSF, UCF and others), Python, C, C++,
@@ -72,8 +72,9 @@ important.
 
 ## Approvals
 
-The AI may read, list and search project files freely. Every edit, command and MCP call waits
-for **Allow** or **Decline**. To steer it instead, type what it should do and press Send.
+The AI may read, list, search and compile project files freely. Every edit, command, simulation
+and MCP call waits for **Allow** or **Decline**. To steer it instead, type what it should do and
+press Send.
 "Allow all edits this session" and "Allow this tool this session" last until you change project
 or close the program. Commands always ask.
 
@@ -200,6 +201,58 @@ While the separate window is open, other programs on your computer could connect
 **Treat the folder `.wild-harness` in your home folder like a password**: it holds your
 signed-in sessions.
 
+## Compiling and simulating
+
+The AI can check its own VHDL, Verilog and SystemVerilog with `hcomp`, the program of
+[hdl-compile](https://github.com/xTheBearx/hdl-compile). It is not part of this project: choose
+yours under **Settings > HDL tools**. HDL Validator brings one along, in its folder
+`resources/tools/hdl-compile`. An AI you are already talking to learns of it in a new chat.
+
+- **After each change** to a VHDL or Verilog file, the file and those that use it are compiled, and
+  the errors go to the AI with the result of the change. This only reads files, so it does not ask
+  you. You can turn it off.
+- **At any time:** the AI can have files of the project compiled, also without asking you.
+- **Test benches:** the AI names one, and after your Allow it is simulated with the files it needs.
+  "Allow this tool this session" covers later runs, except for designs that open files themselves,
+  as those could overwrite something.
+
+You need not list files or their order. Files are found by what they declare: of two with the same
+entity, the one in the nearest folder is used. A library name other than `work` is given to the files
+that are used under it. Folders that FPGA tools make, such as `project.runs`, are left out.
+
+The AI gets a short answer instead of the whole output:
+
+```
+FAILED: 3 errors in counter_tb. The first:
+  30 ns, tb/counter_tb.vhd:12: q is 2, expected 1
+  40 ns, tb/counter_tb.vhd:12: q is 4, expected 2
+  50 ns, tb/counter_tb.vhd:12: q is 6, expected 3
+What led to the first one:
+counter_tb.q = 2 (0010) since 25 ns, set in rtl/counter.vhd:16: q <= count;
+  counter_tb.dut.count = 2 (0010) since 25 ns, set in rtl/counter.vhd:12: count <= count + 2;
+```
+
+| Answer | Meaning |
+| --- | --- |
+| PASSED | It ran to its end without errors, and its checks ran. Checks in a branch that was not taken are listed. |
+| FAILED | A check failed, the bench printed a failure, or the run broke off. |
+| INCOMPLETE | No error, but the bench stopped before some of its checks, for example waiting for a signal. |
+| NOT FINISHED | No error until the time limit or the `stop_time`. |
+| NO CHECKS | It ran, but it compares nothing, so it proves nothing. |
+| NOT RUN | It does not compile, needs a library that is not in the project, or uses something `hcomp` does not support. |
+
+What counts as a check is found by its wording (`assert`, `$error`, a printed "FAIL", calls such as
+`check(...)`), so read a bench before you rely on it. PASSED only means that the bench found nothing.
+
+Vendor libraries such as `unisim` are not in your project, so designs that use them can be checked
+only in part, and not simulated.
+
+**Version 0.1.5** of hdl-compile gives wrong results for some designs. Of the 449 test benches in
+HDL Validator's library, it fails 9 that newer versions pass, among them I2C and SPI flash models. If
+an error makes no sense, try a newer version. Newer versions are also an MCP server, which is
+started by itself and gives the AI more tools, such as coverage and waveform questions. Those always
+ask first, as they can reach files outside the project.
+
 ## MCP servers
 
 Enter them under **Settings > MCP servers**, in the format other MCP clients use:
@@ -269,4 +322,5 @@ Do not add `.exe` files to this repository. A feature that needs a program, such
 compiler, must use one the user already has, from the `PATH` or from a path they set.
 
 The window tests use a fake chat site included in `tests/` and need no display. Set
-`WILD_HARNESS_BROWSER` to the path of Edge, Chrome or Chromium to include the separate window.
+`WILD_HARNESS_BROWSER` to the path of Edge, Chrome or Chromium to include the separate window, and
+`HCOMP` to the path of `hcomp` to include real simulations.

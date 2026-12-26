@@ -248,6 +248,7 @@ class ProjectTools:
         self.root = root.resolve()
         self.ui = ui
         self.changes: dict[Path, Change] = {}  # what this turn has done so far
+        self.saved: list[str] = []  # the names of the files saved since it was last cleared
 
     def take_changes(self) -> list[Change]:
         """The files changed since this was last called."""
@@ -436,6 +437,7 @@ class ProjectTools:
         full.write_bytes(data)
         first = self.changes.setdefault(full, Change(full, name, old, data, folders))
         first.after = data
+        self.saved.append(name)
         return f"{name} saved."
 
     async def edit_file(self, path: str, old: str, new: str) -> str:

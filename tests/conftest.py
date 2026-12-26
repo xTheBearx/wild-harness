@@ -2,6 +2,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -158,3 +159,28 @@ def card_site(tmp_path):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield httpd
     httpd.shutdown()
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.py").write_bytes(b"x = 1\r\ny = 2\r\n")
+    (root / ".env").write_text("TOKEN=abc\n")
+    return root
+
+
+@pytest.fixture
+def hcomp(tmp_path):
+    """A stand-in for hcomp. Its folder holds what it says."""
+    folder = tmp_path / "hcomp folder"
+    folder.mkdir()
+    script = Path(__file__).with_name("fake_hcomp.py")
+    if os.name == "nt":
+        program = folder / "hcomp.cmd"
+        program.write_text(f'@"{sys.executable}" "{script}" "%~dp0." %*\n')
+    else:
+        program = folder / "hcomp"
+        program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "{folder}" "$@"\n')
+        program.chmod(0o755)
+    return program
